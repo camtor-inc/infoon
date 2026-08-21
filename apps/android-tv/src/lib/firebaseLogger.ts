@@ -23,6 +23,68 @@ type LogLevel = "info" | "warn" | "error";
 
 const LOG_THROTTLE_MS = 60_000;
 
+/**
+ * 하루 쓰기 상한.
+ *
+ * 로그는 eventType별 60초 스로틀만 걸려 있어서, 어떤 이벤트가 계속 재발하면
+ * 기기 1대가 하루 1,440건까지 쓸 수 있다. 40대면 57,600건이고 Firestore
+ * 무료 요금제 상한(쓰기 20,000건/일)을 넘긴다. 상한을 넘기면 그날은 로그뿐
+ * 아니라 기기 상태 기록까지 전부 실패해서 운영이 눈이 먼 상태가 된다.
+ *
+ * 그래서 기기당 하루 총량과 eventType별 총량을 함께 제한한다.
+ * (40대 x 400건 = 16,000건으로, 상태 기록 몫을 남겨둔다)
+ */
+const MAX_LOGS_PER_DAY = 400;
+const MAX_LOGS_PER_EVENT_TYPE_PER_DAY = 40;
+
+let quotaDayKey = "";
+let dailyLogCount = 0;
+let dailyCountByEventType: Record<string, number> = {};
+let quotaWarnedAt = 0;
+
+function getDayKey(now: number) {
+  return new Date(now).toISOString().slice(0, 10);
+}
+
+/**
+ * 상한을 넘지 않았으면 true. 넘겼으면 false 를 돌려주고 호출 측에서 버린다.
+ * 날짜가 바뀌면 카운터를 초기화한다.
+ */
+function consumeLogQuota(eventType: string, now: number) {
+  const dayKey = getDayKey(now);
+
+  if (dayKey !== quotaDayKey) {
+    quotaDayKey = dayKey;
+    dailyLogCount = 0;
+    dailyCountByEventType = {};
+    quotaWarnedAt = 0;
+  }
+
+  const eventCount = dailyCountByEventType[eventType] || 0;
+
+  if (
+    dailyLogCount >= MAX_LOGS_PER_DAY ||
+    eventCount >= MAX_LOGS_PER_EVENT_TYPE_PER_DAY
+  ) {
+    // 상한에 걸렸다는 사실 자체는 하루 한 번만 남긴다(그것도 총량 안에서).
+    if (!quotaWarnedAt && dailyLogCount < MAX_LOGS_PER_DAY) {
+      quotaWarnedAt = now;
+      console.log("[FIREBASE_LOG] daily quota reached:", {
+        eventType,
+        dailyLogCount,
+        eventCount,
+      });
+    }
+
+    return false;
+  }
+
+  dailyLogCount += 1;
+  dailyCountByEventType[eventType] = eventCount + 1;
+
+  return true;
+}
+
 const ALLOWED_INFO_LOGS = new Set([
   "STATUS_REQUEST_RECEIVED",
   "PUSHER_REFRESH_RECEIVED",
@@ -34,6 +96,18 @@ const ALLOWED_INFO_LOGS = new Set([
   "UPDATE_NOT_AVAILABLE",
   "UPDATE_AVAILABLE",
   "UPDATE_FETCHED",
+
+  // 아래 3개는 코드에서 계속 보내고 있었는데 허용목록에 없어서 조용히 버려지고
+  // 있었다. 원인 분석에 필요해서 추가한다.
+  "PLAYLIST_REFRESH_APPLIED",
+  "QUBER_AUTORUN_SETUP",
+
+  // 앱이 백그라운드에서 복귀해 현재 콘텐츠를 다시 재생한 시점.
+  "APP_RESUMED",
+  // 앱이 백그라운드로 빠진 시점. 무인 기기가 왜 이탈했는지 추적용.
+  "APP_BACKGROUNDED",
+  // 백그라운드 복귀·네트워크 복구 후 Pusher 재연결 성공.
+  "PUSHER_RECONNECTED",
 ]);
 
 const ALLOWED_WARN_LOGS = new Set([
@@ -47,6 +121,22 @@ const ALLOWED_WARN_LOGS = new Set([
   "QUBER_STATUS_READ_FAILED",
 
   "UPDATE_CHECK_FAILED",
+
+  // 네트워크가 끊긴 동안에는 로그 전송 자체가 불가능하다. 그래서 끊긴 시점을
+  // 따로 보내지 않고, 복구된 뒤에 오프라인 지속 시간을 담아 한 번만 보낸다.
+  "NETWORK_RECOVERED",
+
+  "VIDEO_AUTO_RELOAD_SKIPPED",
+
+  // 아래 2개도 코드에서 보내고 있었지만 허용목록에 없어 버려지던 것들이다.
+  // IMAGE_STUCK_WATCHDOG 은 "화면이 멈췄다"는 증상 자체의 신호라 특히 중요하다.
+  "IMAGE_STUCK_WATCHDOG",
+  "IMAGE_PREFETCH_FAILED",
+
+  // 콘텐츠 1개짜리 영상에서 네이티브 loop 가 동작하지 않아 폴백으로 넘어간 경우.
+  // 어느 기기가 그런지 식별하기 위해 남긴다.
+  "SINGLE_VIDEO_REPLAY",
+  "SINGLE_VIDEO_RELOAD",
 ]);
 
 const ALLOWED_ERROR_LOGS = new Set([
@@ -55,6 +145,8 @@ const ALLOWED_ERROR_LOGS = new Set([
   "VIDEO_STATUS_ERROR",
   "PLAYER_FATAL_ERROR",
   "QUBER_FATAL_ERROR",
+
+  "VIDEO_AUTO_RELOAD",
 ]);
 
 function sanitizeDocIdPart(value: string) {
@@ -127,6 +219,10 @@ export async function sendDeviceLog(params: {
     const lastSentAt = lastSentMap[throttleKey] || 0;
 
     if (now - lastSentAt < LOG_THROTTLE_MS) return;
+
+    if (!consumeLogQuota(eventType, now)) {
+      return;
+    }
 
     lastSentMap[throttleKey] = now;
 
@@ -214,6 +310,12 @@ export async function updateDeviceStatus(params: {
     connectType?: unknown;
     wifiSsid?: unknown;
     lastError?: unknown;
+    // 앱이 netinfo 로 관찰한 연결 상태. 셋탑박스가 보고하는 connectType 과 달리
+    // 앱 입장에서 실제로 통신이 가능한지를 나타낸다.
+    isConnected?: boolean;
+    lastOfflineMs?: number | null;
+    lastOfflineAt?: number | null;
+    checkedAtClient?: number;
   };
 
   payload?: unknown;

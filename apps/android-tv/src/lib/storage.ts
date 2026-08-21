@@ -36,3 +36,76 @@ export async function saveAuth(payload: {
     AsyncStorage.setItem(STORAGE_KEYS.ORIENTATION, payload.orientation),
   ]);
 }
+
+export type VideoAutoReloadState = {
+  /** 마지막 자동 재시작 시각(ms). 없으면 0. */
+  at: number;
+  /** 그날 자동 재시작한 횟수. */
+  count: number;
+  /** count 가 어느 날짜의 것인지(YYYY-MM-DD). */
+  day: string;
+};
+
+function getDayKey(time: number) {
+  return new Date(time).toISOString().slice(0, 10);
+}
+
+/**
+ * 영상 반복 실패로 앱을 자동 재시작한 기록을 읽는다.
+ *
+ * 자동 재시작은 JS 컨텍스트를 초기화하므로 메모리에만 두면 쿨다운과 횟수가
+ * 사라진다. 그러면 원인이 계속 남아 있는 기기가 종일 재시작을 반복할 수 있다.
+ * 날짜가 바뀌었으면 횟수는 0으로 본다.
+ */
+export async function getVideoAutoReloadState(): Promise<VideoAutoReloadState> {
+  const empty: VideoAutoReloadState = {
+    at: 0,
+    count: 0,
+    day: getDayKey(Date.now()),
+  };
+
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_KEYS.VIDEO_AUTO_RELOAD_AT);
+
+    if (!raw) return empty;
+
+    // 예전 버전은 시각만 문자열로 저장했다. 그 형식도 읽을 수 있게 둔다.
+    if (!raw.startsWith("{")) {
+      const parsed = Number(raw);
+
+      return Number.isFinite(parsed) && parsed > 0
+        ? { at: parsed, count: 0, day: getDayKey(parsed) }
+        : empty;
+    }
+
+    const parsed = JSON.parse(raw) as Partial<VideoAutoReloadState>;
+    const at = Number(parsed?.at);
+    const count = Number(parsed?.count);
+    const day = typeof parsed?.day === "string" ? parsed.day : "";
+    const today = getDayKey(Date.now());
+
+    return {
+      at: Number.isFinite(at) && at > 0 ? at : 0,
+      count: day === today && Number.isFinite(count) && count > 0 ? count : 0,
+      day: today,
+    };
+  } catch (error) {
+    console.log("[STORAGE] read video auto reload state failed:", error);
+    return empty;
+  }
+}
+
+export async function saveVideoAutoReloadState(time: number, count: number) {
+  try {
+    await AsyncStorage.setItem(
+      STORAGE_KEYS.VIDEO_AUTO_RELOAD_AT,
+      JSON.stringify({
+        at: time,
+        count,
+        day: getDayKey(time),
+      }),
+    );
+  } catch (error) {
+    console.log("[STORAGE] save video auto reload state failed:", error);
+  }
+}

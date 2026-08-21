@@ -2,6 +2,7 @@ import { useState } from "react";
 import {
   ActivityIndicator,
   KeyboardAvoidingView,
+  NativeModules,
   Platform,
   Pressable,
   StyleSheet,
@@ -10,10 +11,88 @@ import {
   View,
 } from "react-native";
 
+import { withTimeout } from "../lib/apiClient";
 import { login } from "../lib/authApi";
 import { registerDevice } from "../lib/deviceApi";
 import { updateDeviceStatus } from "../lib/firebaseLogger";
 import { saveAuth } from "../lib/storage";
+
+const QUBER_HARDWARE_ID_TIMEOUT_MS = 3000;
+
+type QuberModuleType = {
+  sendRequest?: (jsonMsg: string) => Promise<string>;
+};
+
+const QuberModule = NativeModules.QuberModule as QuberModuleType | undefined;
+
+function makeQuberRequestId() {
+  const now = new Date();
+  const pad = (n: number, len = 2) => String(n).padStart(len, "0");
+
+  return (
+    now.getFullYear().toString() +
+    pad(now.getMonth() + 1) +
+    pad(now.getDate()) +
+    pad(now.getHours()) +
+    pad(now.getMinutes()) +
+    pad(now.getSeconds()) +
+    pad(now.getMilliseconds(), 3)
+  );
+}
+
+function normalizeMac(value: unknown) {
+  return typeof value === "string" && value.trim().length > 0
+    ? value.trim()
+    : null;
+}
+
+/**
+ * 셋탑박스(Quber)의 하드웨어 고유값(MAC)을 읽어온다.
+ * device_model_name 에는 그동안 의미 없는 고정 문자열("Quber Android TV")이
+ * 들어가고 있었는데, 이 값을 실제 하드웨어 고유값으로 대체하기 위해 사용한다.
+ *
+ * cmdCode 211008(CPU/Memory 정보 읽기)은 Ethernet MAC 과 Wi-Fi MAC 을 한 번에
+ * 같이 반환하므로 이걸로 두 값을 모두 확보한 뒤, Ethernet MAC 을 우선 사용하고
+ * 없으면(교내망 보안 정책으로 대부분 Wi-Fi로만 연결돼 있어 유선 인터페이스가
+ * 비활성인 경우가 많음) Wi-Fi MAC 으로 대체한다.
+ *
+ * QuberModule 이 없거나(에뮬레이터/개발 환경) 요청이 실패하거나 두 값 모두 없으면
+ * null 을 반환하고, 호출 측에서 기존 문자열로 안전하게 폴백한다.
+ * 로그인/기기 등록 흐름을 막지 않는다.
+ *
+ * 연동 가이드(8.4.2)에 "예외 발생 시 응답이 안 올 수도 있다"고 명시돼 있어,
+ * 네이티브 응답이 영영 안 오는 경우에도 로그인이 무한정 멈추지 않도록
+ * withTimeout 으로 최대 대기 시간을 강제한다.
+ */
+async function getStbHardwareId(): Promise<string | null> {
+  try {
+    if (!QuberModule || typeof QuberModule.sendRequest !== "function") {
+      return null;
+    }
+
+    const response = await withTimeout(
+      QuberModule.sendRequest(
+        JSON.stringify({
+          requestId: makeQuberRequestId(),
+          cmdCode: "211008",
+        }),
+      ),
+      QUBER_HARDWARE_ID_TIMEOUT_MS,
+      "QUBER_HARDWARE_ID",
+    );
+
+    const parsed =
+      typeof response === "string" ? JSON.parse(response) : response;
+
+    const ethernetMac = normalizeMac(parsed?.params?.ethernetMAC);
+    const wifiMac = normalizeMac(parsed?.params?.wifiMAC);
+
+    return ethernetMac || wifiMac || null;
+  } catch (error) {
+    console.log("[QUBER] hardware MAC read failed:", error);
+    return null;
+  }
+}
 
 type LoginCompletePayload = {
   token: string;
@@ -234,9 +313,14 @@ export function LoginScreen({ onLoginComplete }: LoginScreenProps) {
       stage = "register";
       setStatus("로그인 성공 · 기기 등록 중...");
 
+      const stbHardwareId = await getStbHardwareId();
+
       const registerRes = await registerDevice(token, {
         modelId: "quber-android-tv",
-        modelName: "Quber Android TV",
+        // 셋탑박스 고유 식별을 위해 Ethernet MAC(우선) 또는 Wi-Fi MAC(대체)을
+        // 올려보낸다. Quber 모듈을 못 읽어온 경우(구형 빌드/개발 환경)에는
+        // 기존 고정값으로 폴백한다.
+        modelName: stbHardwareId || "Quber Android TV",
         orientation: "default",
         userId: getUserId(user),
         organization: getUserOrganization(user),

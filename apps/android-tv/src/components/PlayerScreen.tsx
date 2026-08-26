@@ -19,7 +19,18 @@ import {
 
 import { fetchDevices } from "../lib/deviceApi";
 import { sendDeviceLog, updateDeviceStatus } from "../lib/firebaseLogger";
-import { extractContentsForDevice } from "../lib/playlist";
+import {
+  PlaylistBucket,
+  extractDevicePlaylistIds,
+  extractPlaylistBucketsForDevice,
+  flattenPlaylistBuckets,
+} from "../lib/playlist";
+import { subscribeTimeSchedule } from "../lib/scheduleStore";
+import {
+  TimeScheduleEntry,
+  formatLocalDateTime,
+  resolveActivePlaylistIds,
+} from "../lib/timeSchedule";
 import {
   getVideoAutoReloadState,
   saveVideoAutoReloadState,
@@ -169,8 +180,7 @@ const BLANK_SCREEN_NOTICE_DELAY = 3000;
 
 const PACKAGE_NAME = "com.infoon.tv";
 
-const PUSHER_KEY =
-  process.env.EXPO_PUBLIC_PUSHER_KEY || "a707a1d344893077c43d";
+const PUSHER_KEY = process.env.EXPO_PUBLIC_PUSHER_KEY || "a707a1d344893077c43d";
 const PUSHER_CLUSTER = process.env.EXPO_PUBLIC_PUSHER_CLUSTER || "ap3";
 
 const PUSHER_REFRESH_EVENT = "refresh";
@@ -429,7 +439,10 @@ async function setHdmiOutputOn() {
   });
 
   if (isQuberOk(stringAttempt)) {
-    return { stringAttempt: parseQuberResponse(stringAttempt), booleanAttempt: null };
+    return {
+      stringAttempt: parseQuberResponse(stringAttempt),
+      booleanAttempt: null,
+    };
   }
 
   const booleanAttempt = await sendQuberRequest("213020", {
@@ -522,7 +535,11 @@ async function readQuberDeviceStatus(): Promise<QuberStatusResult> {
 function normalizeNativeCommand(eventName: string, eventData: unknown) {
   let command = eventName;
 
-  if (eventName === "quber_command" && eventData && typeof eventData === "object") {
+  if (
+    eventName === "quber_command" &&
+    eventData &&
+    typeof eventData === "object"
+  ) {
     const data = eventData as Record<string, unknown>;
 
     if (typeof data.command === "string") {
@@ -583,9 +600,104 @@ function normalizeNativeCommand(eventName: string, eventData: unknown) {
   }
 }
 
+/**
+ * 편성 섀도 모드 재평가 주기.
+ *
+ * 이 단계에서는 판정만 하고 재생은 바꾸지 않는다. 30초마다 다시 계산하되
+ * **결과가 달라졌을 때만** 로그를 남긴다(로그 일일 상한이 있으므로).
+ *
+ * 로그 스로틀(LOG_THROTTLE_MS)과 같은 60초로 두면, 타이머 드리프트로 평가가
+ * 59.9초 시점에 걸릴 때 로그가 아무 흔적 없이 버려진다. 절반으로 줄여 피한다.
+ */
+const SCHEDULE_SHADOW_INTERVAL = 30_000;
+
+/**
+ * ★ 킬 스위치 — 편성을 실제 재생에 반영할지.
+ *
+ * `false` 면 판정은 하되 결과를 재생에 쓰지 않는다(섀도 모드). 지금까지의
+ * 동작과 완전히 같다. 무인 40대에 나가는 변경이라 **끈 채로 배포해서 앱이
+ * 멀쩡한 것부터 확인하고, 그다음에 켠다.**
+ *
+ * 문제가 생기면 이 값을 false 로 되돌리고 OTA 한 번이면 원복된다. 어드민
+ * 편성 데이터를 지울 필요가 없다.
+ */
+const SCHEDULE_ENABLED = false;
+
+/**
+ * 편성 판정 결과가 "지금 틀 게 하나도 없다"로 나왔을 때 화면을 비울지.
+ *
+ * `true` = 비우지 않고 **직전 재생을 그대로 유지**한다.
+ *
+ * 이 경우는 배정된 플레이리스트가 전부 편성을 갖고 있고 그게 전부 지나버린
+ * 때에만 나온다(채우기 담당조차 없는 상태). 드물지만 불가능하지는 않다.
+ * 그때 화면을 비우면 복도에 걸린 TV 가 까맣게 남고, 셋탑박스는 무인이라
+ * 아무도 모른 채 며칠이 갈 수 있다. **편성 때문에 검은 화면이 되는 경로는
+ * 만들지 않는다** 는 판단이다. 대신 warn 로그를 남겨 어드민에서 보이게 한다.
+ */
+const KEEP_PLAYING_WHEN_SCHEDULE_EMPTY = true;
+
+/**
+ * 이미지 전환 후 앞 레이어를 내리기까지의 지연.
+ *
+ * 뒤 레이어(back)의 source 를 새 이미지로 바꾸면 안드로이드가 비트맵을 붙이기까지
+ * 몇 프레임이 걸린다. 그런데 그 순간 앞 레이어(front)를 같이 내려버리면 그 몇
+ * 프레임 동안 가릴 게 없어서 media 의 검은 배경이 그대로 보인다 — 이게 이미지가
+ * 바뀔 때마다 깜빡이던 원인이다.
+ *
+ * front 를 조금 더 띄워둬서 back 이 그려질 시간을 준다. 이미지는 이미
+ * prefetch 되어 있으므로 이 정도면 충분하다.
+ */
+const FRONT_IMAGE_RELEASE_DELAY = 200;
+
+/**
+ * 이미지끼리 넘어갈 때의 크로스페이드 길이.
+ *
+ * 100ms 였는데 사실상 하드컷이라 "확 바뀐다"는 인상을 준다. 사이니지에서는
+ * 400ms 안팎이 자연스럽다.
+ *
+ * 이 시간은 **콘텐츠 표시 시간을 갉아먹지 않는다.** 재생 시간 타이머는 페이드가
+ * 끝난 뒤(completeImageTransition)에 시작하므로, 전환 주기만 그만큼 길어진다.
+ *
+ * opacity 애니메이션은 useNativeDriver 라 JS 스레드 부하가 없다. 다만 이 시간
+ * 동안 1080p 레이어 두 장이 합성되므로, 저사양 기기에서 페이드가 끊겨 보이면
+ * 이 값을 줄이면 된다.
+ */
+const IMAGE_CROSSFADE_DURATION = 400;
+
+/**
+ * 재생 목록이 실제로 바뀌었는지 비교하기 위한 서명.
+ *
+ * 정렬해서 비교한다. 백엔드가 플레이리스트/콘텐츠 순서를 매번 같은 순서로
+ * 돌려준다는 보장이 없는데, 순서만 달라진 것을 "변경"으로 보면 새로고침마다
+ * 재생이 처음으로 돌아가 버린다. 추가·삭제·교체는 정렬해도 잡힌다.
+ */
+function getContentsSignature(contents: ContentItem[]) {
+  return contents
+    .map((content) => `${content.type}:${content.url}:${content.duration}`)
+    .sort()
+    .join("|");
+}
+
 export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   const [status, setStatus] = useState<PlayerStatus>("loading");
   const [, setContents] = useState<ContentItem[]>([]);
+  // ── 편성 섀도 모드 ────────────────────────────────────────────
+  // 아래 값들은 **재생에 전혀 쓰이지 않고, 리렌더도 일으키지 않는다.**
+  // 판정 결과를 로그로만 남기는 단계라, 여기서 무슨 일이 나도 화면은
+  // 지금까지와 똑같이 돌아야 한다.
+  const assignedPlaylistIdsRef = useRef<number[]>([]);
+  // 판정 이펙트가 편성표를 **의존성이 아니라 ref 로** 읽는다.
+  // 의존성에 넣으면 스냅샷이 올 때마다(내용이 같아도 배열 참조가 바뀐다)
+  // 이펙트가 재생성되면서 아래 서명이 초기화돼 같은 로그를 다시 보내고,
+  // 30초 타이머도 매번 0부터 다시 시작한다.
+  const scheduleEntriesRef = useRef<TimeScheduleEntry[]>([]);
+  const shadowSignatureRef = useRef<string>("");
+  // 마지막으로 조회에 성공한 플레이리스트별 콘텐츠.
+  // 편성 재평가는 이걸 다시 걸러내기만 하므로 **네트워크를 타지 않는다.**
+  // 덕분에 오프라인에서도 시간대 전환이 계속 돈다.
+  const playlistBucketsRef = useRef<PlaylistBucket[]>([]);
+  // "틀 게 없어서 유지했다" 로그를 30초마다 반복해서 보내지 않기 위한 표식.
+  const emptyKeptSignatureRef = useRef<string>("");
   const [currentIndex, setCurrentIndex] = useState(0);
   // 콘텐츠가 1개뿐인 플레이리스트에서 "다음"이 자기 자신인 경우를 위한 카운터.
   // setCurrentIndex 에 같은 값을 넣으면 React 가 리렌더를 건너뛰어서
@@ -628,6 +740,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     url: string;
     durationMs: number;
   } | null>(null);
+  // 전환이 끝난 뒤 앞 레이어를 내리는 타이머 (FRONT_IMAGE_RELEASE_DELAY 참고)
+  const frontImageReleaseTimerRef = useRef<ReturnType<
+    typeof setTimeout
+  > | null>(null);
   const pendingImageFallbackTimerRef = useRef<ReturnType<
     typeof setTimeout
   > | null>(null);
@@ -696,7 +812,11 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   );
 
   const handleNativeCommandRef = useRef<
-    (eventName: string, eventData: unknown, channelName: string) => Promise<void>
+    (
+      eventName: string,
+      eventData: unknown,
+      channelName: string,
+    ) => Promise<void>
   >(async () => {});
 
   const handleStatusRequestRef = useRef<(eventData?: unknown) => Promise<void>>(
@@ -811,6 +931,11 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     if (singleVideoReplayTimerRef.current) {
       clearTimeout(singleVideoReplayTimerRef.current);
       singleVideoReplayTimerRef.current = null;
+    }
+
+    if (frontImageReleaseTimerRef.current) {
+      clearTimeout(frontImageReleaseTimerRef.current);
+      frontImageReleaseTimerRef.current = null;
     }
   }, []);
 
@@ -1007,7 +1132,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
       if (nextImageIndex === null) {
         console.log("[PLAYER] next image not found. fallback to next:", reason);
-        scheduleIndexChange((currentIndexRef.current + 1) % list.length, reason);
+        scheduleIndexChange(
+          (currentIndexRef.current + 1) % list.length,
+          reason,
+        );
         return;
       }
 
@@ -1114,10 +1242,27 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       markDisplayChanged();
 
       setBackImageUrl(url);
-      setFrontImageUrl("");
       setBackImageFailed(false);
       sameIndexRetryRef.current = 0;
-      frontImageOpacityRef.current.setValue(0);
+
+      // 앞 레이어는 여기서 내리지 않는다.
+      //
+      // back 의 source 를 바꾼 직후에는 새 비트맵이 아직 안 붙어 있어서, 이때
+      // front 를 같이 없애면 media 의 검은 배경이 몇 프레임 그대로 보인다.
+      // 이미지가 바뀔 때마다 깜빡이던 원인이 이것이다.
+      // front(같은 이미지, opacity 1)를 잠깐 더 띄워 back 이 그려질 시간을 준다.
+      if (frontImageReleaseTimerRef.current) {
+        clearTimeout(frontImageReleaseTimerRef.current);
+      }
+
+      frontImageReleaseTimerRef.current = setTimeout(() => {
+        frontImageReleaseTimerRef.current = null;
+
+        if (playSeqRef.current !== seq) return;
+
+        frontImageOpacityRef.current.setValue(0);
+        setFrontImageUrl("");
+      }, FRONT_IMAGE_RELEASE_DELAY);
 
       activeContentTypeRef.current = "image";
       isPreparingVideoRef.current = false;
@@ -1200,7 +1345,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
       Animated.timing(frontImageOpacityRef.current, {
         toValue: 1,
-        duration: 100,
+        duration: IMAGE_CROSSFADE_DURATION,
         useNativeDriver: true,
       }).start(({ finished }) => {
         if (!finished) return;
@@ -1214,7 +1359,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
   const handleFrontImageLoaded = useCallback(() => {
     // onLoadEnd 직후 바로 교체하면 일부 Android TV에서 한 프레임 튈 수 있어서
-    // 다음 프레임에 100ms micro fade를 시작한다.
+    // 다음 프레임에 크로스페이드를 시작한다(IMAGE_CROSSFADE_DURATION).
     requestAnimationFrame(() => {
       commitPendingImage("on_load_end");
     });
@@ -1478,6 +1623,148 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     unlockTransition,
   ]);
 
+  /**
+   * 재생 목록을 실제 화면에 반영한다.
+   *
+   * 조회(loadPlaylist)와 편성 재평가가 **같은 경로**를 쓰도록 떼어냈다.
+   * 두 곳에 같은 로직을 복사해두면 한쪽만 고쳐져서 "새로고침으로는 바뀌는데
+   * 시간이 지나면 안 바뀐다" 같은 증상이 난다.
+   */
+  const applyContents = useCallback(
+    (
+      nextContents: ContentItem[],
+      options: {
+        reason?: string;
+        isInitialLoad: boolean;
+        hasExistingContents: boolean;
+      },
+    ) => {
+      const { reason, isInitialLoad, hasExistingContents } = options;
+
+      if (!nextContents.length) {
+        void sendDeviceLog({
+          deviceId,
+          eventType: "PLAYLIST_EMPTY",
+          level: "warn",
+          message: "playlist is empty",
+          payload: {
+            reason,
+          },
+        });
+
+        if (isInitialLoad || !hasExistingContents) {
+          contentsRef.current = [];
+          setContents([]);
+          setStatus("empty");
+        }
+
+        return;
+      }
+
+      // 어드민에서 콘텐츠를 바꾸고 새로고침을 눌러도, 지금까지는 목록만 조용히
+      // 교체되고 화면은 "현재 콘텐츠가 끝날 때"까지 그대로였다. 콘텐츠가 1개인
+      // 플레이리스트에서는 끝나는 시점이 없어서 사실상 영영 반영되지 않았다.
+      // 목록이 실제로 바뀐 경우에는 처음부터 다시 재생해서 즉시 반영한다.
+      const nextSignature = getContentsSignature(nextContents);
+
+      const isChanged = nextSignature !== contentsSignatureRef.current;
+
+      contentsSignatureRef.current = nextSignature;
+      contentsRef.current = nextContents;
+      setContents(nextContents);
+
+      if (isInitialLoad || !hasExistingContents) {
+        currentIndexRef.current = 0;
+        setCurrentIndex(0);
+        setStatus("playing");
+        return;
+      }
+
+      if (!isChanged) {
+        console.log("[PLAYER] playlist unchanged. keep playing");
+        setStatus("playing");
+        return;
+      }
+
+      playSeqRef.current += 1;
+
+      clearTimers();
+      clearVideo();
+      setVideoVisibleSafely(false);
+      unlockTransition();
+
+      currentIndexRef.current = 0;
+      setCurrentIndex(0);
+      setStatus("playing");
+
+      // 인덱스가 이미 0이면 setCurrentIndex 만으로는 재생 이펙트가 돌지 않는다.
+      setReplayTick((tick) => tick + 1);
+
+      void sendDeviceLog({
+        deviceId,
+        eventType: "PLAYLIST_REFRESH_APPLIED",
+        level: "info",
+        message: "playlist changed. restarted from the first content",
+        payload: {
+          reason,
+          contentsLength: nextContents.length,
+        },
+      });
+    },
+    [
+      clearTimers,
+      clearVideo,
+      deviceId,
+      setVideoVisibleSafely,
+      unlockTransition,
+    ],
+  );
+
+  /**
+   * 지금 이 시각에 재생해야 할 콘텐츠 목록.
+   *
+   * `null` 을 돌려주면 **"아무것도 하지 말라"** 는 뜻이다. 지금 나오는 걸
+   * 그대로 두라는 신호이지 빈 목록이 아니다. 이 둘을 섞으면 화면이 꺼진다.
+   */
+  const selectContentsForNow = useCallback(
+    (buckets: PlaylistBucket[], now: Date) => {
+      if (!SCHEDULE_ENABLED) {
+        return flattenPlaylistBuckets(buckets);
+      }
+
+      const assigned = Array.from(
+        new Set(
+          buckets
+            .map((bucket) => bucket.playlistId)
+            .filter((id) => Number.isFinite(id)),
+        ),
+      );
+
+      // 배정 자체를 못 읽었으면 편성을 적용할 근거가 없다. 원본 그대로.
+      if (!assigned.length) {
+        return flattenPlaylistBuckets(buckets);
+      }
+
+      const resolution = resolveActivePlaylistIds(
+        scheduleEntriesRef.current,
+        assigned,
+        now,
+      );
+
+      // 편성상 지금 틀 게 없는 경우. 기본값은 "직전 재생 유지".
+      if (resolution.reason === "empty") {
+        if (KEEP_PLAYING_WHEN_SCHEDULE_EMPTY) {
+          return null;
+        }
+
+        return [];
+      }
+
+      return flattenPlaylistBuckets(buckets, resolution.playlistIds);
+    },
+    [],
+  );
+
   const loadPlaylist = useCallback(
     async (reason?: string) => {
       const isInitialLoad = reason === "mount";
@@ -1504,84 +1791,54 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
       try {
         const response = await fetchDevices(token);
-        const nextContents = extractContentsForDevice(response, deviceId);
+        const buckets = extractPlaylistBucketsForDevice(response, deviceId);
 
-        if (!nextContents.length) {
-          void sendDeviceLog({
+        playlistBucketsRef.current = buckets;
+
+        // 판정에 "무엇이 배정돼 있는가"가 필요하다.
+        //
+        // try 로 감싸는 이유: 이 줄은 loadPlaylist 의 try 블록 안에 있어서,
+        // 여기서 예외가 나면 바깥 catch 로 떨어져 **재생 목록 갱신이 통째로
+        // 취소되고 error 상태까지 갈 수 있다.** 편성 때문에 재생이 멈추는 일은
+        // 없어야 하므로 실패해도 조용히 넘긴다.
+        try {
+          assignedPlaylistIdsRef.current = extractDevicePlaylistIds(
+            response,
             deviceId,
-            eventType: "PLAYLIST_EMPTY",
-            level: "warn",
-            message: "playlist is empty",
-            payload: {
-              reason,
-            },
-          });
+          );
+        } catch (shadowError) {
+          console.log(
+            "[SCHEDULE_SHADOW] collect assigned failed:",
+            shadowError,
+          );
+        }
 
-          if (isInitialLoad || !hasExistingContents) {
-            contentsRef.current = [];
-            setContents([]);
-            setStatus("empty");
-          }
+        // 편성 판정이 어떤 이유로든 던지면 편성을 끈 것과 같이 처리한다.
+        // 조회는 성공했는데 판정 하나 때문에 재생이 멈추면 안 된다.
+        let nextContents: ContentItem[] | null;
 
+        try {
+          nextContents = selectContentsForNow(buckets, new Date());
+        } catch (scheduleError) {
+          console.log("[SCHEDULE] select failed:", scheduleError);
+          nextContents = flattenPlaylistBuckets(buckets);
+        }
+
+        // null = "지금 나오는 걸 그대로 두라". 조회 자체는 성공했으므로
+        // 오류 상태로 만들지 않는다.
+        if (nextContents === null) {
+          // 부팅 직후처럼 유지할 재생이 없으면 "playing" 으로 두면 안 된다.
+          // 재생 이펙트가 빈 목록을 만나 곧바로 "empty" 로 떨어지고, 5분 뒤
+          // 재시도에서 같은 일이 반복돼 화면이 계속 깜빡인다. 바로 "empty" 로
+          // 보내 안내 화면을 띄우는 편이 정직하고 조용하다.
+          setStatus(contentsRef.current.length > 0 ? "playing" : "empty");
           return;
         }
 
-        // 어드민에서 콘텐츠를 바꾸고 새로고침을 눌러도, 지금까지는 목록만 조용히
-        // 교체되고 화면은 "현재 콘텐츠가 끝날 때"까지 그대로였다. 콘텐츠가 1개인
-        // 플레이리스트에서는 끝나는 시점이 없어서 사실상 영영 반영되지 않았다.
-        // 목록이 실제로 바뀐 경우에는 처음부터 다시 재생해서 즉시 반영한다.
-        // 정렬해서 비교한다. 백엔드가 플레이리스트/콘텐츠 순서를 매번 같은 순서로
-        // 돌려준다는 보장이 없는데, 순서만 달라진 것을 "변경"으로 보면 새로고침마다
-        // 재생이 처음으로 돌아가 버린다. 추가·삭제·교체는 정렬해도 잡힌다.
-        const nextSignature = nextContents
-          .map(
-            (content) => `${content.type}:${content.url}:${content.duration}`,
-          )
-          .sort()
-          .join("|");
-
-        const isChanged = nextSignature !== contentsSignatureRef.current;
-
-        contentsSignatureRef.current = nextSignature;
-        contentsRef.current = nextContents;
-        setContents(nextContents);
-
-        if (isInitialLoad || !hasExistingContents) {
-          currentIndexRef.current = 0;
-          setCurrentIndex(0);
-          setStatus("playing");
-          return;
-        }
-
-        if (!isChanged) {
-          console.log("[PLAYER] playlist unchanged. keep playing");
-          setStatus("playing");
-          return;
-        }
-
-        playSeqRef.current += 1;
-
-        clearTimers();
-        clearVideo();
-        setVideoVisibleSafely(false);
-        unlockTransition();
-
-        currentIndexRef.current = 0;
-        setCurrentIndex(0);
-        setStatus("playing");
-
-        // 인덱스가 이미 0이면 setCurrentIndex 만으로는 재생 이펙트가 돌지 않는다.
-        setReplayTick((tick) => tick + 1);
-
-        void sendDeviceLog({
-          deviceId,
-          eventType: "PLAYLIST_REFRESH_APPLIED",
-          level: "info",
-          message: "playlist changed. restarted from the first content",
-          payload: {
-            reason,
-            contentsLength: nextContents.length,
-          },
+        applyContents(nextContents, {
+          reason,
+          isInitialLoad,
+          hasExistingContents,
         });
       } catch (error) {
         const message = getErrorMessage(error);
@@ -1609,13 +1866,14 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       }
     },
     [
+      applyContents,
       clearTimers,
       clearVideo,
       deviceId,
+      selectContentsForNow,
       setImageUrlSafely,
       setVideoVisibleSafely,
       token,
-      unlockTransition,
     ],
   );
 
@@ -1902,7 +2160,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
         console.log("[NATIVE COMMAND] reload-app skipped: updates disabled");
       } catch (error) {
-        console.log("[NATIVE COMMAND] reload-app failed:", getErrorMessage(error));
+        console.log(
+          "[NATIVE COMMAND] reload-app failed:",
+          getErrorMessage(error),
+        );
       }
 
       console.log("[NATIVE COMMAND] reload-app fallback: load playlist");
@@ -2046,10 +2307,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
             "auto_video_failure",
           );
         } catch (error) {
-          console.log(
-            "[PLAYER] auto reload failed:",
-            getErrorMessage(error),
-          );
+          console.log("[PLAYER] auto reload failed:", getErrorMessage(error));
         } finally {
           isAutoReloadingRef.current = false;
         }
@@ -2144,7 +2402,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           }
 
           case "check-update": {
-            await checkAndApplyUpdateRef.current("native_check_update", eventData);
+            await checkAndApplyUpdateRef.current(
+              "native_check_update",
+              eventData,
+            );
             return;
           }
 
@@ -2531,7 +2792,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
       const now = Date.now();
 
-      if (now - lastResumeReplayAtRef.current < APP_RESUME_REPLAY_MIN_INTERVAL) {
+      if (
+        now - lastResumeReplayAtRef.current <
+        APP_RESUME_REPLAY_MIN_INTERVAL
+      ) {
         console.log("[PLAYER] app resumed but replay skipped (too soon)");
         return;
       }
@@ -2630,7 +2894,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   useEffect(() => {
     // 화면에 보이는 이미지: back 레이어가 있고 로드에 실패하지 않았거나,
     // front 레이어가 올라와 있는 경우.
-    const hasVisibleImage = (!!backImageUrl && !backImageFailed) || !!frontImageUrl;
+    const hasVisibleImage =
+      (!!backImageUrl && !backImageFailed) || !!frontImageUrl;
     const isBlank = !videoVisible && !hasVisibleImage;
 
     if (!isOffline || !isBlank) {
@@ -2645,13 +2910,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     return () => {
       clearTimeout(timer);
     };
-  }, [
-    isOffline,
-    videoVisible,
-    backImageUrl,
-    frontImageUrl,
-    backImageFailed,
-  ]);
+  }, [isOffline, videoVisible, backImageUrl, frontImageUrl, backImageFailed]);
 
   useEffect(() => {
     if (status !== "error") return;
@@ -2983,7 +3242,9 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     }
 
     if (activeContentTypeRef.current !== "video") {
-      console.log("[PLAYER] ignored playingChange while active content is not video");
+      console.log(
+        "[PLAYER] ignored playingChange while active content is not video",
+      );
       return;
     }
 
@@ -3080,13 +3341,16 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
         if (isPlaying) return;
 
-        console.log("[PLAYER] single video replay did not start. reload current");
+        console.log(
+          "[PLAYER] single video replay did not start. reload current",
+        );
 
         void sendDeviceLog({
           deviceId,
           eventType: "SINGLE_VIDEO_RELOAD",
           level: "warn",
-          message: "single video replay did not start. reloading current content",
+          message:
+            "single video replay did not start. reloading current content",
           url: contentsRef.current[0]?.url || "",
           payload: {
             contentsLength: contentsRef.current.length,
@@ -3206,6 +3470,187 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     };
   }, [deviceId, goNext, status]);
 
+  /**
+   * ── 편성 구독 ────────────────────────────────────────────────
+   *
+   * 편성표를 Firestore 에서 구독해 ref 에 담아둔다. 여기서 무슨 일이 나도
+   * 화면에는 영향이 없어야 한다 — 구독 실패는 scheduleStore 안에서 재구독
+   * 백오프로 처리되고, 편성표가 영영 안 오면 "편성 없음"이 되어 지금까지와
+   * 같은 동작이 된다.
+   */
+  useEffect(() => {
+    if (!deviceId) return;
+
+    return subscribeTimeSchedule(String(deviceId), (snapshot) => {
+      // state 로 두지 않는다. 편성표는 판정에만 쓰이고 화면에 그리지 않으므로,
+      // state 로 만들면 셋탑박스에 **아무 의미 없는 리렌더만** 유발한다.
+      // 이렇게 하면 섀도 모드가 렌더를 단 한 번도 일으키지 않는다.
+      scheduleEntriesRef.current = snapshot.entries;
+    });
+  }, [deviceId]);
+
+  /**
+   * ── 편성 재평가 ──────────────────────────────────────────────
+   *
+   * 30초마다 "지금 이 시각이면 무엇을 틀어야 하는가"를 다시 계산한다.
+   * 결과가 직전과 다를 때만 로그를 남기고(로그 상한), SCHEDULE_ENABLED 가
+   * 켜져 있으면 재생에도 반영한다.
+   *
+   * **경계 시각에 타이머를 거는 대신 30초 폴링을 쓰는 이유**: 경계 타이머는
+   * 기기가 절전에 들어갔다 깨거나 시각이 보정되면 어긋나고, 그때 어긋난 걸
+   * 알아챌 방법이 없다. 30초 폴링은 상태를 계속 되묻는 방식이라 어떤 이유로
+   * 어긋나도 다음 30초에 스스로 맞춰진다. 계산은 전부 메모리 안에서 끝나고
+   * 네트워크를 타지 않는다.
+   */
+  useEffect(() => {
+    if (!deviceId) return;
+
+    const evaluate = () => {
+      try {
+        // 기기 API 가 같은 플레이리스트를 중복으로 돌려주는 경우가 있어도
+        // wouldChange 가 영구 true 가 되지 않도록 중복을 제거한다.
+        const assigned = Array.from(
+          new Set(assignedPlaylistIdsRef.current.map(Number)),
+        );
+
+        const entries = scheduleEntriesRef.current;
+
+        // 아직 기기 정보를 못 받았으면 비교할 기준이 없다.
+        // ★ 여기서 evaluate 를 끝내면 안 된다. 아래 반영 블록은 자기 조건을
+        //    따로 확인하므로, 로그를 못 남기는 것과 반영을 못 하는 것을
+        //    같은 return 으로 묶으면 안 된다.
+        if (assigned.length) {
+          const now = new Date();
+          const resolution = resolveActivePlaylistIds(entries, assigned, now);
+
+          const scheduled = [...resolution.playlistIds].sort((a, b) => a - b);
+          const assignedSorted = [...assigned].sort((a, b) => a - b);
+
+          // 지금 재생 중인 목록 = 배정된 전부(편성 적용 전 동작).
+          // 편성을 켜면 이게 scheduled 로 바뀐다.
+          const wouldChange = scheduled.join(",") !== assignedSorted.join(",");
+
+          const signature = `${resolution.reason}:${scheduled.join(",")}`;
+
+          // 결과가 그대로면 보내지 않는다. 로그 일일 상한을 아끼기 위함.
+          // ★ return 이 아니라 조건문이어야 한다. return 으로 두면 "판정 결과가
+          //    직전과 같은" tick 에서 아래 반영 블록이 통째로 건너뛰어져, 반영이
+          //    "판정이 바뀌는 순간" 단 한 번만 일어난다. 그 한 번이 어떤 이유로든
+          //    실패하면 다음 경계까지 몇 시간을 잘못된 목록으로 재생한다.
+          if (signature !== shadowSignatureRef.current) {
+            shadowSignatureRef.current = signature;
+
+            const payload = {
+              reason: resolution.reason,
+              scheduledPlaylistIds: scheduled,
+              assignedPlaylistIds: assignedSorted,
+              unscheduledPlaylistIds: resolution.unscheduledPlaylistIds,
+              scheduleEntryCount: entries.length,
+              wouldChange,
+              // 판정은 전부 기기 로컬 시각 기준이다. 나중에 서버 시각과 나란히 놓고
+              // 시계가 틀어진 기기를 찾을 수 있도록 같이 남긴다.
+              deviceLocalTime: formatLocalDateTime(now),
+            };
+
+            void sendDeviceLog({
+              deviceId,
+              eventType: wouldChange
+                ? "SCHEDULE_SHADOW_DIFF"
+                : "SCHEDULE_SHADOW",
+              level: wouldChange ? "warn" : "info",
+              message: SCHEDULE_ENABLED
+                ? wouldChange
+                  ? "편성에 따라 재생 목록을 바꿉니다"
+                  : "편성 판정 결과가 현재 재생 목록과 같습니다"
+                : wouldChange
+                  ? "편성을 켜면 재생 목록이 달라집니다"
+                  : "편성 판정 결과가 현재 재생 목록과 같습니다",
+              payload,
+            });
+
+            console.log("[SCHEDULE]", payload);
+          }
+        }
+      } catch (error) {
+        // 판정이 재생을 방해하는 일은 절대 없어야 한다.
+        console.log("[SCHEDULE] evaluate failed:", error);
+      }
+
+      // ── 여기서부터가 실제 반영 ──────────────────────────────
+      // 위 로그 블록과 try 를 나눠 둔다. 로그 전송이 실패해도 반영은 돌아야
+      // 하고, 반대로 반영에서 문제가 나도 로그는 남아야 진단이 된다.
+      if (!SCHEDULE_ENABLED) return;
+
+      try {
+        const buckets = playlistBucketsRef.current;
+
+        // 아직 한 번도 조회에 성공하지 못했으면 거를 원본이 없다.
+        if (!buckets.length) return;
+
+        const nextContents = selectContentsForNow(buckets, new Date());
+
+        // null = 지금 나오는 걸 그대로 두라.
+        //
+        // 빈 배열도 같이 묶는다. 편성이 지목한 플레이리스트에 재생 가능한
+        // 콘텐츠가 하나도 없는 경우인데, 지금 나오는 게 있다면 그걸 끄는 것보다
+        // 유지하는 쪽이 안전하다. 여기서 applyContents([]) 를 부르면
+        // **PLAYLIST_EMPTY 경고가 30초마다 나가 그날치 로그 상한을 태워버린다.**
+        if (
+          nextContents === null ||
+          (nextContents.length === 0 && contentsRef.current.length > 0)
+        ) {
+          if (emptyKeptSignatureRef.current !== shadowSignatureRef.current) {
+            emptyKeptSignatureRef.current = shadowSignatureRef.current;
+
+            void sendDeviceLog({
+              deviceId,
+              eventType: "SCHEDULE_EMPTY_KEPT",
+              level: "warn",
+              message: "편성상 지금 틀 것이 없어 직전 재생을 유지합니다",
+              payload: {
+                scheduleEntryCount: scheduleEntriesRef.current.length,
+                deviceLocalTime: formatLocalDateTime(new Date()),
+              },
+            });
+          }
+
+          return;
+        }
+
+        // ★ 바뀐 게 없으면 여기서 끝낸다.
+        //
+        // applyContents 는 목록이 같아도 setContents/setStatus 를 호출하는데,
+        // 그러면 **30초마다 리렌더가 한 번씩 도는** 셈이 된다. 셋탑박스에서
+        // 아무 의미 없는 리렌더는 그 자체가 비용이다. 재생 중에는 이 경로가
+        // 거의 항상 "변화 없음"이므로 반드시 먼저 걸러낸다.
+        const nextSignature = getContentsSignature(nextContents);
+
+        if (
+          contentsRef.current.length > 0 &&
+          nextSignature === contentsSignatureRef.current
+        ) {
+          return;
+        }
+
+        applyContents(nextContents, {
+          reason: "schedule",
+          isInitialLoad: false,
+          hasExistingContents: contentsRef.current.length > 0,
+        });
+      } catch (error) {
+        // 반영에 실패하면 지금 나오던 것이 그대로 남는다. 그게 안전한 쪽이다.
+        console.log("[SCHEDULE] apply failed:", error);
+      }
+    };
+
+    evaluate();
+    const timer = setInterval(evaluate, SCHEDULE_SHADOW_INTERVAL);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [applyContents, deviceId, selectContentsForNow]);
+
   if (status === "loading") {
     return (
       <View style={styles.center}>
@@ -3231,9 +3676,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       <View style={styles.center}>
         <Text style={styles.errorTitle}>콘텐츠 조회 오류</Text>
         <Text style={styles.message}>{errorMessage}</Text>
-        <Text style={styles.subMessage}>
-          30초 후 자동으로 다시 조회합니다.
-        </Text>
+        <Text style={styles.subMessage}>30초 후 자동으로 다시 조회합니다.</Text>
 
         <Pressable style={styles.secondaryButton} onPress={onLogout}>
           <Text style={styles.secondaryButtonText}>로그인으로 돌아가기</Text>

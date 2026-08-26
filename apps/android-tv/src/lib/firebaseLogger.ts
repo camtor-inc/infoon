@@ -14,6 +14,9 @@ const firebaseConfig = {
 const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 const db = getFirestore(app);
 
+// 편성표 구독(scheduleStore.ts)도 같은 Firestore 인스턴스를 쓴다.
+export { db };
+
 const DEVICE_LOGS_COLLECTION = "infoon_tv_logs";
 const DEVICE_STATUS_COLLECTION = "infoon_tv_status";
 
@@ -108,6 +111,11 @@ const ALLOWED_INFO_LOGS = new Set([
   "APP_BACKGROUNDED",
   // 백그라운드 복귀·네트워크 복구 후 Pusher 재연결 성공.
   "PUSHER_RECONNECTED",
+
+  // 편성 섀도 모드 — 판정만 하고 재생은 바꾸지 않는 단계에서 남기는 기록.
+  // "지금 편성대로면 재생 목록이 이렇게 됐을 것"을 실제로 바꾸기 전에 며칠치
+  // 데이터로 확인하기 위한 것이다.
+  "SCHEDULE_SHADOW",
 ]);
 
 const ALLOWED_WARN_LOGS = new Set([
@@ -137,6 +145,18 @@ const ALLOWED_WARN_LOGS = new Set([
   // 어느 기기가 그런지 식별하기 위해 남긴다.
   "SINGLE_VIDEO_REPLAY",
   "SINGLE_VIDEO_RELOAD",
+
+  // 편성 판정 결과가 지금 재생 중인 목록과 달라지는 순간.
+  // 4걸음에서 실제로 재생이 바뀔 지점이라 미리 눈에 띄게 warn 으로 남긴다.
+  "SCHEDULE_SHADOW_DIFF",
+
+  // 편성표 구독이 끊긴 경우. Firestore 는 비복구성 오류에서 리스너를 영구
+  // 종료하므로, 조용히 죽어 있는 기기를 찾아내려면 이 신호가 필요하다.
+  "SCHEDULE_SUBSCRIBE_FAILED",
+  // 편성상 지금 틀 것이 없어 직전 재생을 유지한 경우.
+  // 이 로그가 없으면 "편성을 잘못 짜서 옛 콘텐츠가 계속 나가는" 상태를
+  // 운영에서 감지할 방법이 아예 없다.
+  "SCHEDULE_EMPTY_KEPT",
 ]);
 
 const ALLOWED_ERROR_LOGS = new Set([

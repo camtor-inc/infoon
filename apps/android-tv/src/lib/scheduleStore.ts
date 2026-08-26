@@ -1,0 +1,127 @@
+import { doc, onSnapshot } from "firebase/firestore";
+
+import { db, sendDeviceLog } from "./firebaseLogger";
+import { getCachedTimeSchedule, saveCachedTimeSchedule } from "./storage";
+import { TimeScheduleEntry, parseScheduleEntries } from "./timeSchedule";
+
+/**
+ * 편성표 구독.
+ *
+ * 앱은 camtor-server 를 거치지 않고 **Firestore 를 직접 읽습니다.**
+ *   - 이미 Firebase SDK 와 자격증명을 갖고 있어 새 인증이 필요 없다
+ *   - onSnapshot 이라 어드민이 편성을 바꾸면 즉시 반영된다(Pusher 불필요)
+ *   - SDK 가 재연결·오프라인을 알아서 한다. 무인 40대에 새 HTTP 의존성을
+ *     늘리지 않는다
+ *
+ * 쓰기는 하지 않습니다. Firestore 규칙도 이 컬렉션을 write:false 로 막아 두었고,
+ * 유일한 쓰기 경로는 camtor-server(Admin SDK)입니다.
+ */
+
+const COLLECTION = "infoon_time_schedules";
+
+export type ScheduleSnapshot = {
+  entries: TimeScheduleEntry[];
+  /** 캐시에서 복원한 값인지 (네트워크가 아직 안 붙은 상태) */
+  fromCache: boolean;
+  updatedAt: string | null;
+};
+
+/** 구독이 끊겼을 때 다시 붙기까지의 대기 시간(지수 증가) */
+const RESUBSCRIBE_BASE_DELAY = 30_000;
+const RESUBSCRIBE_MAX_DELAY = 10 * 60_000;
+
+export function subscribeTimeSchedule(
+  deviceId: string,
+  onChange: (snapshot: ScheduleSnapshot) => void,
+) {
+  let disposed = false;
+
+  // 서버(또는 SDK 캐시)에서 한 번이라도 받았는지.
+  // 이게 없으면 뒤늦게 끝난 AsyncStorage 읽기가 **더 오래된 편성표로 덮어쓴다.**
+  let serverDelivered = false;
+
+  let unsubscribe: (() => void) | null = null;
+  let retryTimer: ReturnType<typeof setTimeout> | null = null;
+  let retryCount = 0;
+
+  // 부팅 직후·오프라인에서도 판정이 돌아가도록 캐시를 먼저 올린다.
+  void (async () => {
+    const cached = await getCachedTimeSchedule();
+
+    if (disposed || !cached) return;
+    if (serverDelivered) return; // 이미 최신을 받았으면 캐시로 되돌리지 않는다
+    if (String(cached?.deviceId ?? deviceId) !== String(deviceId)) return;
+
+    onChange({
+      entries: parseScheduleEntries(cached),
+      fromCache: true,
+      updatedAt: cached?.updatedAt ?? null,
+    });
+  })();
+
+  const connect = () => {
+    if (disposed) return;
+
+    unsubscribe = onSnapshot(
+    doc(db, COLLECTION, String(deviceId)),
+    (snapshot) => {
+      if (disposed) return;
+
+      serverDelivered = true;
+      retryCount = 0;
+
+      const data = snapshot.exists() ? snapshot.data() : null;
+
+      // 문서가 없는 것은 오류가 아니다. "편성을 아직 만들지 않은 기기"이고,
+      // 그 기기는 배정된 것을 계속 재생하면 된다.
+      const entries = parseScheduleEntries(data);
+
+      onChange({
+        entries,
+        fromCache: false,
+        updatedAt: (data as any)?.updatedAt ?? null,
+      });
+
+      void saveCachedTimeSchedule({
+        deviceId: String(deviceId),
+        entries,
+        updatedAt: (data as any)?.updatedAt ?? null,
+      });
+    },
+    (error) => {
+      // 구독이 실패해도 재생에는 영향이 없어야 한다. 캐시로 계속 간다.
+      //
+      // 다만 Firestore 는 비복구성 오류에서 리스너를 **영구 종료**한다.
+      // 24시간 재시작 없이 도는 기기에서 조용히 죽어 있으면, 나중에 재생을
+      // 편성에 맡기는 단계에서 그대로 사고가 된다. 백오프로 다시 붙는다.
+      console.log("[SCHEDULE] subscribe failed:", error);
+
+      void sendDeviceLog({
+        deviceId,
+        eventType: "SCHEDULE_SUBSCRIBE_FAILED",
+        level: "warn",
+        message: "편성표 구독이 끊겼습니다",
+        payload: { retryCount, error: String(error) },
+      });
+
+      if (disposed) return;
+
+      const delay = Math.min(
+        RESUBSCRIBE_BASE_DELAY * 2 ** retryCount,
+        RESUBSCRIBE_MAX_DELAY,
+      );
+
+      retryCount += 1;
+      retryTimer = setTimeout(connect, delay);
+    },
+    );
+  };
+
+  connect();
+
+  return () => {
+    disposed = true;
+    if (retryTimer) clearTimeout(retryTimer);
+    unsubscribe?.();
+  };
+}

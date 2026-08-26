@@ -109,3 +109,27 @@ export async function saveVideoAutoReloadState(time: number, count: number) {
     console.log("[STORAGE] save video auto reload state failed:", error);
   }
 }
+
+/**
+ * 편성표 캐시.
+ *
+ * 앱은 Firestore 를 직접 구독하지만, 부팅 직후나 네트워크가 끊긴 동안에도
+ * 편성 판정이 돌아가야 한다. 마지막으로 받은 편성표를 디스크에 남긴다.
+ */
+export async function getCachedTimeSchedule(): Promise<any | null> {
+  try {
+    const raw = await AsyncStorage.getItem(STORAGE_KEYS.TIME_SCHEDULE);
+    return raw ? JSON.parse(raw) : null;
+  } catch (error) {
+    console.log("[STORAGE] read time schedule failed:", error);
+    return null;
+  }
+}
+
+export async function saveCachedTimeSchedule(doc: unknown) {
+  try {
+    await AsyncStorage.setItem(STORAGE_KEYS.TIME_SCHEDULE, JSON.stringify(doc));
+  } catch (error) {
+    console.log("[STORAGE] save time schedule failed:", error);
+  }
+}

@@ -13,10 +13,29 @@
  *   - **배정됐는데 편성이 없는 플레이리스트는 "계속 재생"** 으로 본다.
  *     편성표는 필수가 아니라 좁히고 싶을 때만 쓰는 선택 사항이다.
  *   - 편성이 하나도 없는 시간은 **그날 재생 시간이 가장 긴 편성**이 채운다.
+ *   - `dailyWindow` 는 **자정을 넘어도 된다.** `22:00~02:00` 이면 그 날짜의
+ *     00:00~02:00 과 22:00~24:00 두 구간이 활성이다. (아래 참고)
  *
  * 시각은 전부 타임존 오프셋 없는 KST 로컬 문자열("2026-08-24T08:00")이고,
  * 고정 폭이라 사전순 비교가 곧 시간순 비교다. Date 파싱을 거치지 않으므로
  * `new Date("2026-08-24")` 가 UTC 자정으로 읽혀 하루 밀리는 버그가 없다.
+ *
+ * ── 고정 폭 전제를 지키는 방법 ─────────────────────────────────
+ * 사전순 비교는 **형식이 정확할 때만** 시간순 비교가 된다. 어드민이 초를 붙여
+ * 보내거나("...T08:00:00") ISO/UTC 로 보내면("...T08:00:00.000Z") 오류가 아니라
+ * **그럴듯하게 틀린 판정**이 조용히 통과한다(각각 시작 경계 1분 밀림, 9시간
+ * 어긋남). 그래서 `parseScheduleEntries` 가 입력을 정규화하고, 정규화할 수 없는
+ * 항목은 버리면서 이유를 `onInvalid` 로 알린다. 판정 함수들은 정규화된 값만
+ * 받는다고 가정한다.
+ *
+ * ── 자정을 넘는 dailyWindow ────────────────────────────────────
+ * 예전에는 `minute < start || minute >= end` 단순 비교였고, 어드민이 자정 넘김을
+ * 막고 있다는 전제였다. 그런데 그 전제가 깨지면(어드민 규칙 변경, 수동 데이터
+ * 주입) 그 편성은 **하루 24시간 전부 비활성**이 되고 채우기 후보에서도 빠져서,
+ * 아무 흔적 없이 재생되지 않았다. 어드민이 다른 저장소라 감지할 방법도 없었다.
+ * 지금은 활성 구간을 먼저 구간 배열로 만들고(getEntryActiveRanges) 판정과
+ * 재생 시간 계산이 **그 하나를 같이 쓴다.** 두 곳이 따로 계산하다 어긋나는
+ * 경로 자체를 없앤 것이다.
  */
 
 export type ScheduleDailyWindow = {
@@ -67,73 +86,158 @@ export function getWeekdayNumber(dateString: string) {
   return jsDay === 0 ? 7 : jsDay;
 }
 
-export function isEntryActiveAt(
-  entry: TimeScheduleEntry,
-  dateString: string,
-  minute: number,
-) {
-  if (entry.enabled === false) return false;
-  if (!entry.startAt || !entry.endAt) return false;
+// ── 입력 정규화 ─────────────────────────────────────────────────
+//
+// 초·밀리초는 잘라내고 시각은 두 자리로 채운다. **타임존이 붙은 값은 받지
+// 않는다** — "...T08:00:00.000Z" 를 로컬 문자열처럼 비교하면 9시간 어긋난
+// 판정이 오류 없이 통과하기 때문이다. 정규화된 결과는 항상 고정 폭이다.
 
-  const dateTime = `${dateString}T${minutesToTime(minute)}`;
+const LOCAL_DATE_TIME_PATTERN =
+  /^(\d{4})-(\d{2})-(\d{2})T(\d{1,2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/;
 
-  // 고정 폭 문자열이라 사전순 비교가 곧 시간순 비교다.
-  if (dateTime < entry.startAt) return false;
-  if (dateTime >= entry.endAt) return false;
+const LOCAL_TIME_PATTERN = /^(\d{1,2}):(\d{2})(?::\d{2}(?:\.\d+)?)?$/;
 
-  if (entry.weekdays && entry.weekdays.length > 0) {
-    if (!entry.weekdays.includes(getWeekdayNumber(dateString))) return false;
-  }
+function isRealDate(year: number, month: number, day: number) {
+  const probe = new Date(year, month - 1, day);
 
-  if (entry.dailyWindow) {
-    const start = timeToMinutes(entry.dailyWindow.start);
-    const end = timeToMinutes(entry.dailyWindow.end);
-
-    // 자정을 넘는 시간대는 어드민에서 막혀 있으므로 단순 비교로 충분하다.
-    if (minute < start || minute >= end) return false;
-  }
-
-  return true;
+  return (
+    probe.getFullYear() === year &&
+    probe.getMonth() === month - 1 &&
+    probe.getDate() === day
+  );
 }
 
+/** "2026-08-24T8:00:00" -> "2026-08-24T08:00". 읽을 수 없으면 null. */
+export function normalizeLocalDateTime(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+
+  const matched = LOCAL_DATE_TIME_PATTERN.exec(value.trim());
+
+  if (!matched) return null;
+
+  const [, year, month, day, hour, minute] = matched;
+
+  if (Number(hour) > 23 || Number(minute) > 59) return null;
+  if (!isRealDate(Number(year), Number(month), Number(day))) return null;
+
+  return `${year}-${month}-${day}T${pad(Number(hour))}:${minute}`;
+}
+
+/** "9:00" -> "09:00". 읽을 수 없으면 null. */
+export function normalizeLocalTime(value: unknown): string | null {
+  if (typeof value !== "string") return null;
+
+  const matched = LOCAL_TIME_PATTERN.exec(value.trim());
+
+  if (!matched) return null;
+
+  const [, hour, minute] = matched;
+
+  if (Number(hour) > 23 || Number(minute) > 59) return null;
+
+  return `${pad(Number(hour))}:${minute}`;
+}
+
+// ── 활성 구간 계산 ──────────────────────────────────────────────
+
+export type MinuteRange = {
+  /** 포함 */
+  from: number;
+  /** 제외 */
+  to: number;
+};
+
 /**
- * 그날 이 편성이 재생되는 총 분(minute).
+ * 그날 이 편성이 활성인 구간들(분, `[from, to)`).
  *
- * 1440번 루프를 돌지 않고 구간을 직접 계산한다. 이 함수는 "편성이 없는 시간을
+ * 판정(isEntryActiveAt)과 재생 시간(getEntryActiveMinutes)이 **둘 다 이 함수를
+ * 쓴다.** 예전에는 각자 계산해서, 한쪽만 고치면 "타임라인에는 나오는데 재생은
+ * 안 되는" 어긋남이 생길 수 있었다.
+ *
+ * 1440번 루프를 돌지 않고 구간을 직접 계산한다. 이 계산은 "편성이 없는 시간을
  * 누가 채울지" 고를 때 **매 분 호출되는 경로**에 있고, 저사양 셋탑박스의 JS
- * 스레드는 이미지 전환 타이머·영상 이벤트·워치독을 모두 처리한다. 편성이
- * 여러 건이면 루프 방식은 회당 수십 ms를 동기로 잡아먹어 재생을 건드릴 수
- * 있다. (편성표를 제대로 채운 기기의 야간·주말은 "활성 편성 0" 상태라
- * 이 경로가 예외가 아니라 정상 상태다.)
+ * 스레드는 이미지 전환 타이머·영상 이벤트·워치독을 모두 처리한다.
  */
-export function getEntryActiveMinutes(
+export function getEntryActiveRanges(
   entry: TimeScheduleEntry,
   dateString: string,
-) {
-  if (entry.enabled === false) return 0;
-  if (!entry.startAt || !entry.endAt) return 0;
+): MinuteRange[] {
+  if (entry.enabled === false) return [];
+  if (!entry.startAt || !entry.endAt) return [];
 
   if (entry.weekdays && entry.weekdays.length > 0) {
-    if (!entry.weekdays.includes(getWeekdayNumber(dateString))) return 0;
+    if (!entry.weekdays.includes(getWeekdayNumber(dateString))) return [];
   }
 
   const startDate = entry.startAt.slice(0, 10);
   const endDate = entry.endAt.slice(0, 10);
 
-  // 이 날짜가 구간 밖이면 0분.
-  if (startDate > dateString) return 0;
-  if (endDate < dateString) return 0;
+  // 이 날짜가 연속 구간 밖이면 활성 구간이 없다.
+  if (startDate > dateString) return [];
+  if (endDate < dateString) return [];
 
-  // 구간이 이 날짜에서 시작/끝나면 그만큼 잘라낸다.
-  let from = startDate === dateString ? timeToMinutes(entry.startAt.slice(11)) : 0;
-  let to = endDate === dateString ? timeToMinutes(entry.endAt.slice(11)) : MINUTES_PER_DAY;
+  // 연속 구간이 이 날짜에서 차지하는 범위. 시작/종료 날짜에서는 그만큼 잘린다.
+  const spanFrom =
+    startDate === dateString ? timeToMinutes(entry.startAt.slice(11)) : 0;
+  const spanTo =
+    endDate === dateString
+      ? timeToMinutes(entry.endAt.slice(11))
+      : MINUTES_PER_DAY;
 
-  if (entry.dailyWindow) {
-    from = Math.max(from, timeToMinutes(entry.dailyWindow.start));
-    to = Math.min(to, timeToMinutes(entry.dailyWindow.end));
+  if (spanTo <= spanFrom) return [];
+
+  if (!entry.dailyWindow) {
+    return [{ from: spanFrom, to: spanTo }];
   }
 
-  return Math.max(0, to - from);
+  const windowStart = timeToMinutes(entry.dailyWindow.start);
+  const windowEnd = timeToMinutes(entry.dailyWindow.end);
+
+  // start == end 는 폭 0으로 본다(예전 단순 비교와 같은 결과).
+  // start > end 는 자정을 넘는 시간대라 두 구간으로 쪼갠다.
+  const windows: MinuteRange[] =
+    windowStart < windowEnd
+      ? [{ from: windowStart, to: windowEnd }]
+      : windowStart > windowEnd
+        ? [
+            { from: 0, to: windowEnd },
+            { from: windowStart, to: MINUTES_PER_DAY },
+          ]
+        : [];
+
+  const ranges: MinuteRange[] = [];
+
+  for (const window of windows) {
+    const from = Math.max(window.from, spanFrom);
+    const to = Math.min(window.to, spanTo);
+
+    if (to > from) {
+      ranges.push({ from, to });
+    }
+  }
+
+  return ranges;
+}
+
+export function isEntryActiveAt(
+  entry: TimeScheduleEntry,
+  dateString: string,
+  minute: number,
+) {
+  return getEntryActiveRanges(entry, dateString).some(
+    (range) => minute >= range.from && minute < range.to,
+  );
+}
+
+/** 그날 이 편성이 재생되는 총 분(minute). */
+export function getEntryActiveMinutes(
+  entry: TimeScheduleEntry,
+  dateString: string,
+) {
+  return getEntryActiveRanges(entry, dateString).reduce(
+    (total, range) => total + (range.to - range.from),
+    0,
+  );
 }
 
 /**
@@ -223,21 +327,138 @@ export function resolveActivePlaylistIds(
   return { playlistIds: [], reason: "empty", unscheduledPlaylistIds };
 }
 
-/** Firestore 문서에서 읽은 값을 편성 배열로 정리 */
-export function parseScheduleEntries(data: any): TimeScheduleEntry[] {
-  const entries = Array.isArray(data?.entries) ? data.entries : [];
+// ── 파싱 ────────────────────────────────────────────────────────
 
-  return entries
-    .filter((entry: any) => entry && entry.startAt && entry.endAt)
-    .map((entry: any) => ({
-      id: String(entry.id ?? ""),
-      playlistId: Number(entry.playlistId),
-      startAt: String(entry.startAt),
-      endAt: String(entry.endAt),
-      dailyWindow: entry.dailyWindow ?? null,
-      weekdays: Array.isArray(entry.weekdays) ? entry.weekdays.map(Number) : null,
-      enabled: entry.enabled !== false,
-      memo: entry.memo ?? null,
-    }))
-    .filter((entry: TimeScheduleEntry) => Number.isFinite(entry.playlistId));
+export type ScheduleInvalidReason =
+  | "NOT_AN_OBJECT"
+  | "BAD_PLAYLIST_ID"
+  | "BAD_START_AT"
+  | "BAD_END_AT"
+  | "BAD_RANGE_ORDER"
+  | "BAD_DAILY_WINDOW"
+  | "BAD_WEEKDAYS";
+
+export type ScheduleInvalidEntry = {
+  /** 읽을 수 있었으면 그 편성 id, 아니면 "" */
+  id: string;
+  reason: ScheduleInvalidReason;
+  /** 어느 값이 문제였는지 (원본 그대로, 로그로 보내 원인을 짚기 위해) */
+  value: unknown;
+};
+
+/**
+ * Firestore 문서에서 읽은 값을 편성 배열로 정리.
+ *
+ * 형식을 정규화하고, 정규화할 수 없는 항목은 **버린다.** 잘못된 값 하나로
+ * 전체 편성을 못 쓰게 만들지는 않되, 조용히 버리지도 않는다 — `onInvalid` 로
+ * 이유를 넘겨서 호출 측이 로그로 남길 수 있게 한다. 그게 없으면 "편성을
+ * 넣었는데 안 나온다"를 운영에서 진단할 방법이 없다.
+ */
+export function parseScheduleEntries(
+  data: any,
+  onInvalid?: (invalid: ScheduleInvalidEntry) => void,
+): TimeScheduleEntry[] {
+  const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
+
+  const result: TimeScheduleEntry[] = [];
+
+  const reject = (
+    id: unknown,
+    reason: ScheduleInvalidReason,
+    value: unknown,
+  ) => {
+    onInvalid?.({ id: id == null ? "" : String(id), reason, value });
+  };
+
+  for (const raw of rawEntries) {
+    if (!raw || typeof raw !== "object") {
+      reject("", "NOT_AN_OBJECT", raw);
+      continue;
+    }
+
+    // `Number(null)` 은 0 이고 `Number.isFinite(0)` 은 true 라, 그냥 Number 로
+    // 변환하면 id 가 없는 편성이 **"0번 플레이리스트의 편성"으로 둔갑한다.**
+    // 그 유령 편성은 어느 배정에도 걸리지 않아 조용히 무시되지만, 어드민에서는
+    // 편성을 넣은 것처럼 보인다. playlist.ts 의 parsePlaylistId 와 같은 방어다.
+    const playlistId =
+      raw.playlistId === null ||
+      raw.playlistId === undefined ||
+      raw.playlistId === ""
+        ? NaN
+        : Number(raw.playlistId);
+
+    if (!Number.isFinite(playlistId)) {
+      reject(raw.id, "BAD_PLAYLIST_ID", raw.playlistId);
+      continue;
+    }
+
+    const startAt = normalizeLocalDateTime(raw.startAt);
+
+    if (!startAt) {
+      reject(raw.id, "BAD_START_AT", raw.startAt);
+      continue;
+    }
+
+    const endAt = normalizeLocalDateTime(raw.endAt);
+
+    if (!endAt) {
+      reject(raw.id, "BAD_END_AT", raw.endAt);
+      continue;
+    }
+
+    // 고정 폭이라 사전순 비교가 곧 시간순 비교다.
+    if (endAt <= startAt) {
+      reject(raw.id, "BAD_RANGE_ORDER", { startAt: raw.startAt, endAt: raw.endAt });
+      continue;
+    }
+
+    let dailyWindow: ScheduleDailyWindow | null = null;
+
+    if (raw.dailyWindow) {
+      const start = normalizeLocalTime(raw.dailyWindow.start);
+      const end = normalizeLocalTime(raw.dailyWindow.end);
+
+      if (!start || !end) {
+        reject(raw.id, "BAD_DAILY_WINDOW", raw.dailyWindow);
+        continue;
+      }
+
+      dailyWindow = { start, end };
+    }
+
+    // 요일은 1=월 … 7=일. 잘못된 값은 **거른 뒤 계속하지 않고 항목을 버린다.**
+    // 어드민이 JS 관습대로 0=일 을 보내면, 걸러서 빈 배열이 될 때 "요일 제한
+    // 없음"이 되어 재생하지 말아야 할 날에 재생된다. 조용히 넓히는 쪽이
+    // 아무것도 안 나오는 쪽보다 나쁘다.
+    let weekdays: number[] | null = null;
+
+    if (Array.isArray(raw.weekdays)) {
+      const parsedWeekdays = raw.weekdays.map(Number);
+
+      const hasBadWeekday = parsedWeekdays.some(
+        (day: number) => !Number.isInteger(day) || day < 1 || day > 7,
+      );
+
+      if (hasBadWeekday) {
+        reject(raw.id, "BAD_WEEKDAYS", raw.weekdays);
+        continue;
+      }
+
+      // 빈 배열은 예전부터 "요일 제한 없음" 이었다. 그대로 둔다.
+      weekdays = parsedWeekdays;
+    }
+
+    result.push({
+      id: String(raw.id ?? ""),
+      playlistId,
+      startAt,
+      endAt,
+      dailyWindow,
+      weekdays,
+      enabled: raw.enabled !== false,
+      memo: raw.memo ?? null,
+    });
+  }
+
+  return result;
 }

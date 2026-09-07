@@ -1,6 +1,8 @@
 import { initializeApp, getApps } from "firebase/app";
 import { getFirestore, serverTimestamp, doc, setDoc } from "firebase/firestore";
 
+import { formatLocalDate } from "./timeSchedule";
+
 const firebaseConfig = {
   apiKey: "AIzaSyDoKXJokKhiY5x-3zFoHFo8c4ISadFPQCE",
   authDomain: "infoon-tv-monitoring.firebaseapp.com",
@@ -45,8 +47,15 @@ let dailyLogCount = 0;
 let dailyCountByEventType: Record<string, number> = {};
 let quotaWarnedAt = 0;
 
+/**
+ * 하루 상한의 기준 날짜.
+ *
+ * **기기 로컬(KST) 기준이어야 한다.** 예전에는 `toISOString()` 이라 UTC 기준
+ * 이었고, 그래서 하루가 KST 09:00 에 바뀌었다. 밤새 로그 상한을 태운 기기는
+ * 자정이 지나도 안 풀려 다음 날 오전까지 운영이 눈이 먼 상태로 남았다.
+ */
 function getDayKey(now: number) {
-  return new Date(now).toISOString().slice(0, 10);
+  return formatLocalDate(new Date(now));
 }
 
 /**
@@ -157,6 +166,11 @@ const ALLOWED_WARN_LOGS = new Set([
   // 이 로그가 없으면 "편성을 잘못 짜서 옛 콘텐츠가 계속 나가는" 상태를
   // 운영에서 감지할 방법이 아예 없다.
   "SCHEDULE_EMPTY_KEPT",
+
+  // 어드민이 보낸 편성 항목의 형식이 앱이 아는 형식과 달라서 버린 경우.
+  // 두 저장소가 나뉘어 있어 형식이 어긋나도 알 방법이 없었고, 그동안은
+  // "그럴듯하게 틀린 판정"이 조용히 통과했다. 이 신호가 그걸 드러낸다.
+  "SCHEDULE_INVALID_ENTRY",
 ]);
 
 const ALLOWED_ERROR_LOGS = new Set([

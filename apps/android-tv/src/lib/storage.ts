@@ -1,5 +1,6 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 import { STORAGE_KEYS } from "../constants/keys";
+import { formatLocalDate } from "./timeSchedule";
 
 export async function getSavedAuth() {
   const [token, deviceId, email, password, user] = await Promise.all([
@@ -46,8 +47,15 @@ export type VideoAutoReloadState = {
   day: string;
 };
 
+/**
+ * 자동 재시작 횟수의 기준 날짜.
+ *
+ * **기기 로컬(KST) 기준이어야 한다.** 예전에는 `toISOString()` 이라 UTC 기준
+ * 이었고, 하루가 KST 09:00 에 바뀌었다. 밤새 하루 상한(3회)을 다 쓴 기기가
+ * 오전 9시에 카운터가 풀려 오전에 또 3회 재시작했다.
+ */
 function getDayKey(time: number) {
-  return new Date(time).toISOString().slice(0, 10);
+  return formatLocalDate(new Date(time));
 }
 
 /**

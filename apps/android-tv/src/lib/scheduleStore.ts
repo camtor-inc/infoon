@@ -2,7 +2,11 @@ import { doc, onSnapshot } from "firebase/firestore";
 
 import { db, sendDeviceLog } from "./firebaseLogger";
 import { getCachedTimeSchedule, saveCachedTimeSchedule } from "./storage";
-import { TimeScheduleEntry, parseScheduleEntries } from "./timeSchedule";
+import {
+  ScheduleInvalidEntry,
+  TimeScheduleEntry,
+  parseScheduleEntries,
+} from "./timeSchedule";
 
 /**
  * 편성표 구독.
@@ -74,7 +78,34 @@ export function subscribeTimeSchedule(
 
       // 문서가 없는 것은 오류가 아니다. "편성을 아직 만들지 않은 기기"이고,
       // 그 기기는 배정된 것을 계속 재생하면 된다.
-      const entries = parseScheduleEntries(data);
+      //
+      // 형식이 어긋난 항목은 parseScheduleEntries 가 버린다. 어드민(odige)이
+      // 다른 저장소라서 형식이 틀어져도 알 방법이 없었으므로, 버린 사실은
+      // 반드시 어드민에서 보이게 남긴다. 스냅샷 1건당 로그 1건으로 묶는다
+      // (항목마다 보내면 60초 스로틀에 첫 건만 남고 나머지는 사라진다).
+      const invalidEntries: ScheduleInvalidEntry[] = [];
+
+      const entries = parseScheduleEntries(data, (invalid) => {
+        invalidEntries.push(invalid);
+      });
+
+      if (invalidEntries.length > 0) {
+        console.log("[SCHEDULE] invalid entries dropped:", invalidEntries);
+
+        void sendDeviceLog({
+          deviceId,
+          eventType: "SCHEDULE_INVALID_ENTRY",
+          level: "warn",
+          message: `편성 ${invalidEntries.length}건을 형식 문제로 버렸습니다`,
+          payload: {
+            droppedCount: invalidEntries.length,
+            keptCount: entries.length,
+            // 로그 문서가 커지지 않도록 앞쪽만 남긴다. 같은 원인이 반복되는
+            // 경우가 대부분이라 이유를 짚는 데는 충분하다.
+            dropped: invalidEntries.slice(0, 10),
+          },
+        });
+      }
 
       onChange({
         entries,

@@ -399,7 +399,8 @@ export type ScheduleInvalidReason =
   | "BAD_END_AT"
   | "BAD_RANGE_ORDER"
   | "BAD_DAILY_WINDOW"
-  | "BAD_WEEKDAYS";
+  | "BAD_WEEKDAYS"
+  | "ENTRIES_NOT_A_LIST";
 
 export type ScheduleInvalidEntry = {
   /** 읽을 수 있었으면 그 편성 id, 아니면 "" */
@@ -421,8 +422,6 @@ export function parseScheduleEntries(
   data: any,
   onInvalid?: (invalid: ScheduleInvalidEntry) => void,
 ): TimeScheduleEntry[] {
-  const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
-
   const result: TimeScheduleEntry[] = [];
 
   const reject = (
@@ -432,6 +431,19 @@ export function parseScheduleEntries(
   ) => {
     onInvalid?.({ id: id == null ? "" : String(id), reason, value });
   };
+
+  // entries 가 있긴 한데 배열이 아니면 알린다.
+  //
+  // 예전에는 조용히 빈 배열이 됐다. 결과는 "편성 없는 기기" = 배정된 것
+  // 전부 재생(선생님이 꺼둔 캠토까지)인데, 운영에서는 "원래 편성이 없는
+  // 기기"와 구분할 방법이 전혀 없었다. camtor-server 는 같은 경우에
+  // ENTRIES_NOT_A_LIST 를 남긴다.
+  // 문서가 아예 없는 경우(data == null)는 정상이므로 알리지 않는다.
+  if (data && data.entries != null && !Array.isArray(data.entries)) {
+    reject("", "ENTRIES_NOT_A_LIST", data.entries);
+  }
+
+  const rawEntries = Array.isArray(data?.entries) ? data.entries : [];
 
   for (const raw of rawEntries) {
     if (!raw || typeof raw !== "object") {
@@ -486,6 +498,18 @@ export function parseScheduleEntries(
         continue;
       }
 
+      // 시작과 끝이 같으면 **길이 0** 이라 영영 재생되지 않는다.
+      //
+      // 그런데 그 편성은 "편성이 붙어 있는 것"으로는 세어지기 때문에
+      // "편성 없는 배정 = 계속 재생"에서도 빠지고, 활성 0분이라 채우기
+      // 후보도 되살리기 후보도 아니다. 결과가 reason:"empty" 로 나와
+      // 직전 재생이 그대로 남는다 — 아무 흔적 없이.
+      // start > end(자정 넘김)는 지원하므로 여기서 걸리지 않는다.
+      if (start === end) {
+        reject(raw.id, "BAD_DAILY_WINDOW", raw.dailyWindow);
+        continue;
+      }
+
       dailyWindow = { start, end };
     }
 
@@ -495,7 +519,19 @@ export function parseScheduleEntries(
     // 아무것도 안 나오는 쪽보다 나쁘다.
     let weekdays: number[] | null = null;
 
-    if (Array.isArray(raw.weekdays)) {
+    if (raw.weekdays !== null && raw.weekdays !== undefined) {
+      // 배열이 아닌 값도 버린다.
+      //
+      // 예전에는 Array.isArray 가 아니면 **아무 말 없이 지나가 weekdays 가
+      // null(= 요일 제한 없음)** 이 됐다. "월요일만" 편성이 7일 내내
+      // 재생되는데 SCHEDULE_INVALID_ENTRY 는 한 줄도 안 나갔다.
+      // 바로 위 주석이 막으려던 것이 정확히 이 경우다.
+      // camtor-server 도 같은 입력을 BAD_WEEKDAYS 로 버린다.
+      if (!Array.isArray(raw.weekdays)) {
+        reject(raw.id, "BAD_WEEKDAYS", raw.weekdays);
+        continue;
+      }
+
       const parsedWeekdays = raw.weekdays.map(Number);
 
       const hasBadWeekday = parsedWeekdays.some(

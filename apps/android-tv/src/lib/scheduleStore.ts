@@ -79,7 +79,22 @@ export function subscribeTimeSchedule(
     (snapshot) => {
       if (disposed) return;
 
-      serverDelivered = true;
+      // 서버에서 온 것인지 로컬 캐시에서 온 것인지 구분한다.
+      //
+      // 부팅 직후 네트워크가 늦게 붙으면 Firestore 는 온라인 대기 시간이
+      // 지난 뒤 **캐시 기준 스냅샷을 강제로 한 번 올린다.** 메모리 캐시라
+      // 그 값은 비어 있다. 예전에는 그걸 서버 응답으로 취급해서
+      //   1) AsyncStorage 복원 경로를 막고(serverDelivered = true)
+      //   2) 편성이 없는 것으로 판정하고
+      //   3) **멀쩡하던 디스크 캐시를 빈 값으로 덮어썼다.**
+      // 1·2 는 붙으면 30초 안에 회복되지만 3 은 회복되지 않는다. 다음
+      // 오프라인 부팅에서 복원할 것이 아예 없어진다.
+      const isFromCache = snapshot.metadata?.fromCache === true;
+
+      if (!isFromCache) {
+        serverDelivered = true;
+      }
+
       retryCount = 0;
 
       const data = snapshot.exists() ? snapshot.data() : null;
@@ -117,15 +132,19 @@ export function subscribeTimeSchedule(
 
       onChange({
         entries,
-        fromCache: false,
+        fromCache: isFromCache,
         updatedAt: (data as any)?.updatedAt ?? null,
       });
 
-      void saveCachedTimeSchedule({
-        deviceId: String(deviceId),
-        entries,
-        updatedAt: (data as any)?.updatedAt ?? null,
-      });
+      // 캐시에서 온 스냅샷으로는 디스크 캐시를 건드리지 않는다.
+      // 문서가 없는 캐시 스냅샷이 멀쩡한 캐시를 빈 값으로 덮어썼다.
+      if (!isFromCache) {
+        void saveCachedTimeSchedule({
+          deviceId: String(deviceId),
+          entries,
+          updatedAt: (data as any)?.updatedAt ?? null,
+        });
+      }
     },
     (error) => {
       // 구독이 실패해도 재생에는 영향이 없어야 한다. 캐시로 계속 간다.

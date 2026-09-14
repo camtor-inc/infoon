@@ -1,7 +1,23 @@
 import { initializeApp, getApps } from "firebase/app";
 import { getFirestore, serverTimestamp, doc, setDoc } from "firebase/firestore";
 
+import { withTimeout } from "./apiClient";
 import { formatLocalDate } from "./timeSchedule";
+
+/**
+ * Firestore 쓰기 한 번을 기다리는 한계 시간.
+ *
+ * setDoc 의 프라미스는 **서버 ack 가 와야** resolve 된다. 랜선은 살아
+ * 있는데 firestore.googleapis.com 만 막힌 학교(방화벽·유해차단·프록시)에서는
+ * 이 프라미스가 영원히 pending 이 된다. 예외가 아니라 "끝나지 않는 await"
+ * 라 try/catch 로도 잡히지 않는다.
+ *
+ * 그 상태에서 reloadAppSafely 의 첫 줄이 `await sendDeviceLog(...)` 였기
+ * 때문에, **자동 재시작이 아예 실행되지 않고 그 프로세스에서 영구
+ * 비활성화**됐다(finally 가 안 돌아 isAutoReloadingRef 가 true 로 굳는다).
+ * 로그 한 줄 때문에 복구가 멈추는 구조였다.
+ */
+const FIRESTORE_WRITE_TIMEOUT = 5000;
 
 const firebaseConfig = {
   apiKey: "AIzaSyDoKXJokKhiY5x-3zFoHFo8c4ISadFPQCE",
@@ -203,6 +219,10 @@ const ALLOWED_WARN_LOGS = new Set([
   // 운영에서 감지할 방법이 아예 없다.
   "SCHEDULE_EMPTY_KEPT",
 
+  // 기기 시간대가 KST 가 아닌 경우. 편성 판정이 통째로 어긋나는데
+  // 화면은 멀쩡해 보여서 이 신호가 없으면 알 방법이 없다.
+  "DEVICE_TIMEZONE_MISMATCH",
+
   // 어드민이 보낸 편성 항목의 형식이 앱이 아는 형식과 달라서 버린 경우.
   // 두 저장소가 나뉘어 있어 형식이 어긋나도 알 방법이 없었고, 그동안은
   // "그럴듯하게 틀린 판정"이 조용히 통과했다. 이 신호가 그걸 드러낸다.
@@ -319,7 +339,11 @@ export async function sendDeviceLog(params: {
       clientCreatedAt: now,
     });
 
-    await setDoc(doc(db, DEVICE_LOGS_COLLECTION, docId), logPayload);
+    await withTimeout(
+      setDoc(doc(db, DEVICE_LOGS_COLLECTION, docId), logPayload),
+      FIRESTORE_WRITE_TIMEOUT,
+      "FIRESTORE_LOG_WRITE",
+    );
   } catch (error) {
     console.log("[FIREBASE_LOG_FAILED]", error);
   }
@@ -426,10 +450,14 @@ export async function updateDeviceStatus(params: {
       clientUpdatedAt: now,
     });
 
-    await setDoc(
-      doc(db, DEVICE_STATUS_COLLECTION, deviceId),
-      statusPayload,
-      { merge: true },
+    // 상태 쓰기도 같은 이유로 시간을 건다. 여기는 await 하는 호출부가
+    // 있어서(updateQuberStatus) 멈추면 명령 처리 전체가 멈춘다.
+    await withTimeout(
+      setDoc(doc(db, DEVICE_STATUS_COLLECTION, deviceId), statusPayload, {
+        merge: true,
+      }),
+      FIRESTORE_WRITE_TIMEOUT,
+      "FIRESTORE_STATUS_WRITE",
     );
   } catch (error) {
     console.log("[FIREBASE_STATUS_FAILED]", error);

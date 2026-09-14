@@ -213,6 +213,9 @@ const PUSHER_SETUP_RETRY_MAX_DELAY = 10 * 60 * 1000;
  */
 const HEARTBEAT_INTERVAL = 15 * 60 * 1000;
 
+/** KST = UTC+9. 편성 판정이 기기 로컬 시간대를 그대로 쓰므로 여기에 맞아야 한다. */
+const KST_OFFSET_MINUTES = 540;
+
 /**
  * 부팅 후 첫 업데이트 확인까지의 여유.
  *
@@ -1632,7 +1635,12 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       clearTimers();
 
       const url = item.url;
-      const duration = Number(item.duration || IMAGE_DURATION_SECONDS);
+      // Number("abc") 는 NaN 이고 Math.max(1, NaN) 도 NaN 이다.
+      // 그대로 두면 setTimeout(NaN) = 0ms 라 이미지가 초고속으로 넘어간다.
+      const rawDuration = Number(item.duration);
+      const duration = Number.isFinite(rawDuration)
+        ? rawDuration
+        : IMAGE_DURATION_SECONDS;
       const durationMs = Math.max(1, duration) * 1000;
 
       currentImageDurationMsRef.current = durationMs;
@@ -3231,6 +3239,43 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   }, [deviceId]);
 
   /**
+   * 기기 시간대가 KST 인지 한 번 확인한다.
+   *
+   * 편성 판정은 `formatLocalDate(now)` 와 `now.getHours()` 만 쓴다. 즉
+   * **기기 로컬 시간대가 곧 판정 기준**인데, 편성 문자열은 KST 고정이다.
+   * 둘이 다르면 그 차이만큼 통째로 어긋난다. 예를 들어 UTC 로 잡힌 기기는
+   * 09:00~17:00 편성을 한 번도 틀지 않고, 대신 선생님이 꺼둔 캠토를 종일
+   * 튼다. 화면은 멀쩡해 보이므로 아무도 모른다.
+   *
+   * 판정이 *안정적으로* 틀리면 SCHEDULE_SHADOW_DIFF 도 거의 안 나가므로
+   * 따로 한 번 알린다. 고치는 건 기기 설정이라 코드로 할 수 있는 건
+   * "보이게 만드는 것"까지다.
+   */
+  useEffect(() => {
+    if (!deviceId) return;
+
+    const offsetMinutes = -new Date().getTimezoneOffset();
+
+    if (offsetMinutes === KST_OFFSET_MINUTES) return;
+
+    console.log("[SCHEDULE] device timezone is not KST:", offsetMinutes);
+
+    void sendDeviceLog({
+      deviceId,
+      eventType: "DEVICE_TIMEZONE_MISMATCH",
+      level: "warn",
+      message: `device timezone is UTC${offsetMinutes >= 0 ? "+" : ""}${
+        offsetMinutes / 60
+      }, expected KST (+9)`,
+      payload: {
+        offsetMinutes,
+        expected: KST_OFFSET_MINUTES,
+        deviceLocalTime: formatLocalDateTime(new Date()),
+      },
+    });
+  }, [deviceId]);
+
+  /**
    * 살아 있다는 신호.
    *
    * 이게 없을 때는 어드민의 기기 상태가 **명령을 보냈을 때만** 갱신됐다.
@@ -3767,9 +3812,45 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     // 콘텐츠가 1개뿐이면 네이티브 loop 가 알아서 반복한다. 여기서 전환을 걸면
     // 플레이어를 다시 세팅하느라 매 회차마다 화면이 깜빡인다.
     if (contentsRef.current.length <= 1) {
+      /**
+       * **안드로이드에서는 네이티브 loop 가 정상이어도 이 이벤트가 온다.**
+       *
+       * 원래 주석은 "loop 가 켜져 있으면 애초에 이 이벤트가 오지 않는다"
+       * 였는데 expo-video 안드로이드 구현이 그렇지 않다.
+       *
+       *   VideoPlayer.kt
+       *     override fun onMediaItemTransition(mediaItem, reason) {
+       *       if (reason == MEDIA_ITEM_TRANSITION_REASON_REPEAT) {
+       *         sendEvent(PlayerEvent.PlayedToEnd())
+       *
+       * 그래서 영상 1개짜리 플레이리스트는 **한 바퀴 돌 때마다** 아래로
+       * 들어왔다. 매 회차 currentTime = 0 을 다시 걸어 되감기가 두 번
+       * 일어나고, "native loop did not repeat" 경고가 40분이면 그 이벤트의
+       * 하루 상한(40건)을 태우고, 2초 확인 타이머가 매번 재무장되면서
+       * 그 시점에 버퍼링 중이면 재생 목록을 통째로 다시 불렀다.
+       *
+       * 지금 실제로 재생 중이면 loop 가 제 일을 한 것이다. 아무것도 하지
+       * 않는다.
+       */
+      let isActuallyPlaying = false;
+
+      try {
+        isActuallyPlaying = player.playing === true;
+      } catch (error) {
+        console.log(
+          "[PLAYER] read player.playing failed:",
+          getErrorMessage(error),
+        );
+      }
+
+      if (isActuallyPlaying) {
+        console.log("[PLAYER] single video looped by native player");
+        return;
+      }
+
       console.log("[PLAYER] single video content. replay in place");
 
-      // 여기까지 왔다는 건 네이티브 loop 가 동작하지 않은 기기라는 뜻이다.
+      // 여기까지 왔으면 네이티브 loop 가 실제로 멈춘 것이다.
       // 어느 기기가 그런지 알아야 하므로 어드민에도 남긴다(60초 스로틀 적용됨).
       void sendDeviceLog({
         deviceId,
@@ -3782,9 +3863,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         },
       });
 
-      // loop 가 켜져 있으면 애초에 이 이벤트가 오지 않는다. 여기까지 왔다는 건
-      // 루프가 동작하지 않은 것이므로 플레이어를 새로 세팅하지 않고
-      // 되감아서 다시 재생한다(플레이어를 다시 만들면 화면이 깜빡인다).
+      // 플레이어를 새로 세팅하지 않고 되감아서 다시 재생한다
+      // (플레이어를 다시 만들면 화면이 깜빡인다).
       try {
         player.loop = true;
         player.currentTime = 0;
@@ -4072,6 +4152,9 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
               // 판정은 전부 기기 로컬 시각 기준이다. 나중에 서버 시각과 나란히 놓고
               // 시계가 틀어진 기기를 찾을 수 있도록 같이 남긴다.
               deviceLocalTime: formatLocalDateTime(now),
+              // 시각뿐 아니라 **시간대**도 같이 남긴다. KST(540)가 아니면
+              // 편성 판정 전체가 그 차이만큼 어긋난다.
+              utcOffsetMinutes: -now.getTimezoneOffset(),
             };
 
             void sendDeviceLog({

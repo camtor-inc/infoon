@@ -338,5 +338,70 @@ ok("꺼진 편성이 여러 개면 전부 되살린다",
    모두되살림.reason === "fallback" &&
    [...모두되살림.playlistIds].sort().join() === `${캠토},${자체}`, 모두되살림);
 
+// ⑧ 실기기에 한 번도 안 올라간 코드에서 나온 것들 (2026-09-14 점검)
+{
+  const bad: ScheduleInvalidEntry[] = [];
+  const parseOne = (raw: unknown) => {
+    bad.length = 0;
+    return parseScheduleEntries({ entries: [raw] }, (e) => bad.push(e));
+  };
+
+  const base = {
+    id: "x",
+    playlistId: 1,
+    startAt: "2026-01-01T00:00",
+    endAt: "2026-12-31T23:59",
+    dailyWindow: null,
+    weekdays: null,
+    enabled: true,
+  };
+
+  // weekdays 가 배열이 아니면 **조용히 "매일"이 되던 것**
+  for (const value of ["1,2,3", 5, { 0: 1 }, true]) {
+    const out = parseOne({ ...base, weekdays: value });
+    ok(
+      `weekdays 가 배열이 아니면 버린다 (${JSON.stringify(value)})`,
+      out.length === 0 && bad[0]?.reason === "BAD_WEEKDAYS",
+      { out, bad },
+    );
+  }
+
+  // 배열은 그대로 통과해야 한다 (회귀 방지)
+  {
+    const out = parseOne({ ...base, weekdays: [1, 3, 5] });
+    ok("정상 요일 배열은 통과한다", out.length === 1 && bad.length === 0);
+  }
+  {
+    const out = parseOne({ ...base, weekdays: [] });
+    ok("빈 요일 배열은 제한 없음으로 통과한다", out.length === 1 && out[0].weekdays?.length === 0);
+  }
+  {
+    const out = parseOne({ ...base, weekdays: null });
+    ok("weekdays null 은 통과한다", out.length === 1 && out[0].weekdays === null);
+  }
+
+  // dailyWindow start == end 는 길이 0 이라 영영 안 나온다 -> 버린다
+  {
+    const out = parseOne({
+      ...base,
+      dailyWindow: { start: "09:00", end: "09:00" },
+    });
+    ok(
+      "dailyWindow 시작=끝 은 버린다",
+      out.length === 0 && bad[0]?.reason === "BAD_DAILY_WINDOW",
+      { out, bad },
+    );
+  }
+
+  // 자정 넘김(start > end)은 계속 지원해야 한다
+  {
+    const out = parseOne({
+      ...base,
+      dailyWindow: { start: "22:00", end: "02:00" },
+    });
+    ok("자정 넘김은 그대로 통과한다", out.length === 1 && bad.length === 0);
+  }
+}
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

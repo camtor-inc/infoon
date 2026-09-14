@@ -650,6 +650,19 @@ const KEEP_PLAYING_WHEN_SCHEDULE_EMPTY = true;
 const FRONT_IMAGE_RELEASE_DELAY = 200;
 
 /**
+ * 그래도 뒤 레이어가 안 그려졌을 때 앞 레이어를 내리는 한계 시각.
+ *
+ * 200ms 는 "보통은 충분한" 값이지 보장이 아니다. 큰 이미지는 뒤 레이어에
+ * 다시 붙는 데 그보다 오래 걸리고, 그 사이에 앞 레이어를 내리면 **가릴 것이
+ * 없어 검은 화면이 한 번 스친다.** 실기기에서 선생님이 올린 이미지 한 장이
+ * 로드에 2.3초 걸리는 것이 logcat 으로 확인됐다.
+ *
+ * 앞·뒤 레이어는 이 시점에 같은 이미지를 그리고 있으므로 더 띄워둬도
+ * 화면은 달라지지 않는다. 기다리는 쪽이 언제나 안전하다.
+ */
+const FRONT_IMAGE_RELEASE_MAX = 1500;
+
+/**
  * 이미지끼리 넘어갈 때의 크로스페이드 길이.
  *
  * 100ms 였는데 사실상 하드컷이라 "확 바뀐다"는 인상을 준다. 사이니지에서는
@@ -744,6 +757,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
    * 세 장 합성되는 셈이라, 저사양 셋탑에서 페이드가 끊겨 보인다.
    */
   const [hasVideoContent, setHasVideoContent] = useState(false);
+  /** 플레이어에 소스가 올라가 있는지. 불필요한 replace(null) 을 막는다. */
+  const hasVideoSourceRef = useRef(false);
 
   const contentsRef = useRef<ContentItem[]>([]);
   const currentIndexRef = useRef(0);
@@ -759,6 +774,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   const playSeqRef = useRef(0);
   const currentImageUrlRef = useRef("");
   const frontImageOpacityRef = useRef(new Animated.Value(0));
+  /** 뒤 레이어가 현재 이미지를 실제로 그렸는지 (앞 레이어를 언제 내릴지 판단) */
+  const backImageReadyRef = useRef(false);
   const pendingImageRef = useRef<{
     seq: number;
     url: string;
@@ -1010,6 +1027,22 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     activeVideoSeqRef.current = 0;
     videoVisibleRef.current = false;
     setVideoVisible(false);
+
+    // 플레이어에 든 것이 없으면 아무것도 하지 않는다.
+    //
+    // clearVideo 는 이미지 전환이 끝날 때마다(completeImageTransition) 불린다.
+    // 그래서 **이미지만 재생하는 기기에서도 5초마다 player.replace(null) 이
+    // 돌고 있었다.** expo-video 가 로그로 직접 경고하는 동작이다.
+    //
+    //   On iOS `VideoPlayer.replace` loads the asset data synchronously on the
+    //   main thread, which can lead to UI freezes ...
+    //
+    // 실기기 logcat 에서 이 경고가 이미지 전환 때마다 한 번씩,
+    // 크로스페이드가 끝나는 지점에 정확히 찍혔다. 전환할 때마다 메인 스레드가
+    // 한 번씩 멈춘 셈이다.
+    if (!hasVideoSourceRef.current) return;
+
+    hasVideoSourceRef.current = false;
 
     try {
       player.pause();
@@ -1293,14 +1326,31 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         clearTimeout(frontImageReleaseTimerRef.current);
       }
 
-      frontImageReleaseTimerRef.current = setTimeout(() => {
-        frontImageReleaseTimerRef.current = null;
+      // 뒤 레이어가 이 이미지를 실제로 그렸는지 확인하고 내린다.
+      backImageReadyRef.current = false;
 
+      const releaseStartedAt = Date.now();
+
+      const releaseFrontImage = () => {
         if (playSeqRef.current !== seq) return;
+
+        const waited = Date.now() - releaseStartedAt;
+
+        if (!backImageReadyRef.current && waited < FRONT_IMAGE_RELEASE_MAX) {
+          frontImageReleaseTimerRef.current = setTimeout(releaseFrontImage, 80);
+          return;
+        }
+
+        frontImageReleaseTimerRef.current = null;
 
         frontImageOpacityRef.current.setValue(0);
         setFrontImageUrl("");
-      }, FRONT_IMAGE_RELEASE_DELAY);
+      };
+
+      frontImageReleaseTimerRef.current = setTimeout(
+        releaseFrontImage,
+        FRONT_IMAGE_RELEASE_DELAY,
+      );
 
       activeContentTypeRef.current = "image";
       isPreparingVideoRef.current = false;
@@ -1571,6 +1621,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           unlockTransition();
           goNextImage("video_start_timeout");
         }, VIDEO_START_TIMEOUT);
+
+        // 여기서부터 플레이어가 무언가를 들고 있다. 실패해도 마찬가지이므로
+        // await 앞에서 표시한다. (clearVideo 가 건너뛰지 않게)
+        hasVideoSourceRef.current = true;
 
         await player.replaceAsync({
           uri: url,
@@ -3749,6 +3803,9 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           style={[styles.media, styles.backgroundImage]}
           resizeMode="contain"
           fadeDuration={0}
+          onLoad={() => {
+            backImageReadyRef.current = true;
+          }}
           onError={(event) =>
             handleImageError(backImageUrl, event.nativeEvent, "back")
           }

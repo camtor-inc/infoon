@@ -851,6 +851,16 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   const frontImageOpacityRef = useRef(new Animated.Value(0));
   /** 뒤 레이어가 현재 이미지를 실제로 그렸는지 (앞 레이어를 언제 내릴지 판단) */
   const backImageReadyRef = useRef(false);
+  /**
+   * 지금 크로스페이드 중인 대상. 애니메이션 콜백의 신원 확인용.
+   *
+   * 콜백에서 `finished` 를 무시하게 되면서 seq 만으로는 부족해졌다.
+   * 예를 들어 페이드 도중 그 이미지가 onError 를 내면 handleImageError 가
+   * 다음으로 넘기는데, 그 사이 seq 는 아직 그대로라 **실패한 URL 이 뒤
+   * 레이어에 올라가고 남의 락까지 풀린다.** 페이드를 중단시키는 쪽에서
+   * 이 값을 비우면 콜백이 스스로 걸러진다.
+   */
+  const activeCrossfadeRef = useRef<unknown>(null);
   const pendingImageRef = useRef<{
     seq: number;
     url: string;
@@ -878,6 +888,16 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   /** 마지막으로 확인한 영상 재생 위치(초)와 그때의 시각. 정지 감시용. */
   const lastVideoPositionRef = useRef(-1);
   const lastVideoProgressAtRef = useRef(0);
+  /**
+   * 앱이 화면 앞에 있는지.
+   *
+   * 영상 정지 감시가 이 값을 본다. expo-video 는 앱이 백그라운드로 가면
+   * 플레이어를 스스로 일시정지하는데, timeUpdate 를 쏘는 시계는 멈추지
+   * 않고 JS 타이머도 계속 돈다. 그래서 **백그라운드에 20초만 있어도
+   * 정지로 오인해 콘텐츠를 계속 넘긴다.** 복귀했을 때 엉뚱한 인덱스에서
+   * 시작하게 된다.
+   */
+  const isAppActiveRef = useRef(true);
   const currentImageDurationMsRef = useRef(IMAGE_DURATION_SECONDS * 1000);
 
   // 영상 재생 실패 시각 목록(최근 VIDEO_FAILURE_WINDOW_MS 구간만 유지)과
@@ -1079,6 +1099,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           pendingImageFallbackTimerRef.current = null;
         }
 
+        activeCrossfadeRef.current = null;
         frontImageOpacityRef.current.stopAnimation();
         frontImageOpacityRef.current.setValue(0);
         setBackImageUrl("");
@@ -1521,6 +1542,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
       frontImageOpacityRef.current.setValue(0);
 
+      activeCrossfadeRef.current = pending;
+
       Animated.timing(frontImageOpacityRef.current, {
         toValue: 1,
         duration: IMAGE_CROSSFADE_DURATION,
@@ -1537,6 +1560,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         //
         // 새 재생이 이어져서 끊긴 경우라면 seq 가 이미 바뀌어 아래에서 걸린다.
         if (playSeqRef.current !== pending.seq) return;
+        // 같은 seq 안에서 이 페이드가 무효가 된 경우(로드 실패 등)도 거른다.
+        if (activeCrossfadeRef.current !== pending) return;
+
+        activeCrossfadeRef.current = null;
 
         completeImageTransition(pending.url, pending.durationMs, pending.seq);
       });
@@ -1588,6 +1615,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           pendingImageFallbackTimerRef.current = null;
         }
 
+        activeCrossfadeRef.current = null;
         frontImageOpacityRef.current.stopAnimation();
         frontImageOpacityRef.current.setValue(0);
         setFrontImageUrl("");
@@ -1644,6 +1672,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           : IMAGE_COMMIT_FALLBACK_UNCACHED,
       );
 
+      activeCrossfadeRef.current = null;
       frontImageOpacityRef.current.stopAnimation();
       frontImageOpacityRef.current.setValue(0);
       setFrontImageUrl(url);
@@ -3004,16 +3033,25 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
         console.log("[PUSHER] reconnect completed:", reason);
 
-        void sendDeviceLog({
-          deviceId,
-          eventType: "PUSHER_RECONNECTED",
-          level: "info",
-          message: `pusher reconnected (${reason})`,
-          payload: {
-            reason,
-            channelNames: pusherChannelNamesRef.current,
-          },
-        });
+        // 5분마다 도는 정기 확인의 성공은 남기지 않는다.
+        //
+        // 워치독이 pusherConnected 게이트를 뗀 뒤로는 붙어 있어도 5분에
+        // 한 번씩 connect() 를 부른다. 그때마다 이 로그를 남기면 **정상
+        // 기기가 매일 이 eventType 의 하루 상한(40건)을 혼자 다 태운다.**
+        // 남겨야 하는 건 "끊겼다가 다시 붙었다"는 사실이지 정기 점검이
+        // 무사했다는 사실이 아니다.
+        if (reason !== "watchdog_periodic") {
+          void sendDeviceLog({
+            deviceId,
+            eventType: "PUSHER_RECONNECTED",
+            level: "info",
+            message: `pusher reconnected (${reason})`,
+            payload: {
+              reason,
+              channelNames: pusherChannelNamesRef.current,
+            },
+          });
+        }
       } catch (error) {
         const message = getErrorMessage(error);
 
@@ -3081,6 +3119,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         pusherConnected: statusSnapshotRef.current.pusherConnected,
       });
 
+      isAppActiveRef.current = nextState === "active";
+
       if (nextState !== "active") {
         // 무인 기기가 왜 백그라운드로 갔는지(오토런 이탈, 다른 앱 실행 등)
         // 추적할 수 있도록 남긴다.
@@ -3097,6 +3137,12 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
         return;
       }
+
+      // 백그라운드에 있던 동안은 재생 위치가 멈춰 있었다. 그 시간을 정지로
+      // 세지 않도록 기준 시각을 지금으로 다시 잡는다.
+      lastVideoProgressAtRef.current = lastVideoProgressAtRef.current
+        ? Date.now()
+        : 0;
 
       // 복귀했으면 Pusher 는 재생 상태와 무관하게 먼저 확인한다.
       void reconnectPusherRef.current("app_resumed");
@@ -3866,6 +3912,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       // 콘텐츠가 1개뿐이어도 건너뛰지 않는다. 영상 1개짜리 기기가 바로
       // 아무 감시도 못 받던 경우였다.
       if (activeContentTypeRef.current === "video") {
+        // 앱이 앞에 없으면 재생이 멈춰 있는 게 정상이다. 감시하지 않는다.
+        if (!isAppActiveRef.current) return;
         if (!videoVisibleRef.current) return;
         if (!lastVideoProgressAtRef.current) return;
 

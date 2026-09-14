@@ -103,7 +103,19 @@ export async function getVideoAutoReloadState(): Promise<VideoAutoReloadState> {
   }
 }
 
-export async function saveVideoAutoReloadState(time: number, count: number) {
+/**
+ * 자동 재시작 이력을 디스크에 남깁니다.
+ *
+ * **성공 여부를 돌려줍니다.** 예전에는 실패를 삼키고 끝냈는데, 저장이
+ * 안 된 채 재시작하면 재시작 후 쿨다운(10분)과 하루 상한(3회)이 **둘 다
+ * 0 으로 초기화**됩니다. 저장 공간이 차거나 AsyncStorage 가 손상된 기기에서
+ * 무한 재시작 루프가 되고, 화면은 계속 부팅 중입니다. 부르는 쪽에서 이 값을
+ * 보고 재시작 여부를 정해야 합니다.
+ */
+export async function saveVideoAutoReloadState(
+  time: number,
+  count: number,
+): Promise<boolean> {
   try {
     await AsyncStorage.setItem(
       STORAGE_KEYS.VIDEO_AUTO_RELOAD_AT,
@@ -113,8 +125,11 @@ export async function saveVideoAutoReloadState(time: number, count: number) {
         day: getDayKey(time),
       }),
     );
+
+    return true;
   } catch (error) {
     console.log("[STORAGE] save video auto reload state failed:", error);
+    return false;
   }
 }
 

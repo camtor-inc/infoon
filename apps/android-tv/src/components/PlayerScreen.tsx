@@ -123,7 +123,28 @@ const VIDEO_START_TIMEOUT = 10000;
 const TRANSITION_LOCK_TIMEOUT = 12000;
 const IMAGE_STUCK_TIMEOUT = 45000;
 const DISPLAY_WATCHDOG_INTERVAL = 10000;
+
+/**
+ * 영상이 "재생 중"인데 재생 위치가 이만큼 전진하지 않으면 멈춘 것으로 본다.
+ *
+ * 이 감시가 없을 때는 **영상 구간이 통째로 무방비**였다. 화면 정지 워치독은
+ * 이미지만 봤고(activeContentTypeRef !== "image" 에서 즉시 반환),
+ * VIDEO_START_TIMEOUT 은 시작만 감시하고 재생이 시작되면 해제된다.
+ *
+ * 그래서 CDN 이 TCP 연결은 유지한 채 바이트 공급을 멈추거나(버퍼 언더런)
+ * 하드웨어 디코더가 프레임 출력에서 행이 나면, playToEnd 도 statusChange
+ * 오류도 오지 않은 채 **마지막 프레임이 그대로 얼어붙었다.** 그 상태에서도
+ * 어드민에는 status: "playing" 으로 보고됐다. 영상 1개짜리 플레이리스트는
+ * 네이티브 loop 로 도는 설계라 playToEnd 자체가 정상 상황에서도 오지 않아,
+ * 몇 시간 동안 생존 신호가 하나도 없었다.
+ *
+ * 20초로 둔다. 학교망에서 버퍼링 몇 초는 흔하지만 20초면 멈춘 것이다.
+ */
+const VIDEO_STALL_TIMEOUT = 20000;
 const ERROR_RETRY_DELAY = 30000;
+
+// 조회 오류 재시도의 상한. 30초에서 시작해 두 배씩 늘리다 여기서 멈춘다.
+const ERROR_RETRY_MAX_DELAY = 5 * 60 * 1000;
 
 // "재생할 콘텐츠가 없습니다" 상태에서 다시 조회해보는 간격.
 // 백엔드 부하를 생각해 넉넉하게 잡는다(기기 40대 x 하루 288회).
@@ -160,6 +181,22 @@ const VIDEO_AUTO_RELOAD_MAX_PER_DAY = 3;
 
 // Pusher 연결이 끊긴 채로 남아 있지 않은지 주기적으로 확인하는 간격.
 const PUSHER_RECONNECT_CHECK_INTERVAL = 60 * 1000;
+
+// 붙어 있는 것처럼 보여도 이 횟수마다 한 번은 강제로 다시 붙여본다.
+// (60초 x 5 = 5분)
+const PUSHER_FORCE_RECONNECT_TICKS = 5;
+
+/**
+ * 살아 있다는 신호를 남기는 주기.
+ *
+ * 예전에는 updateDeviceStatus 가 **어드민이 Pusher 로 명령을 보냈을 때만**
+ * 불렸다. 그래서 어드민에서 "상태가 오래됐다"를 봐도 그게 전원이 꺼진 건지,
+ * 망이 끊긴 건지, Pusher 만 죽은 건지 구별할 수 없었다. 조용한 기기가
+ * 정상인지 사망인지 알 방법이 아예 없었던 셈이다.
+ *
+ * Firestore 쓰기 비용 때문에 짧게 두지 않는다. 40대 x 96회/일 = 3,840건.
+ */
+const HEARTBEAT_INTERVAL = 15 * 60 * 1000;
 
 // 앱이 짧은 간격으로 백그라운드/포그라운드를 반복하는 기기에서, 복귀마다
 // 현재 콘텐츠를 처음부터 다시 재생하면 화면이 계속 끊긴다. 이 간격 안에
@@ -800,6 +837,9 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     null,
   );
   const lastDisplayChangedAtRef = useRef(Date.now());
+  /** 마지막으로 확인한 영상 재생 위치(초)와 그때의 시각. 정지 감시용. */
+  const lastVideoPositionRef = useRef(-1);
+  const lastVideoProgressAtRef = useRef(0);
   const currentImageDurationMsRef = useRef(IMAGE_DURATION_SECONDS * 1000);
 
   // 영상 재생 실패 시각 목록(최근 VIDEO_FAILURE_WINDOW_MS 구간만 유지)과
@@ -1575,6 +1615,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       }
 
       activeContentTypeRef.current = "video";
+      // 정지 감시 기준을 새로 잡는다. 아직 첫 timeUpdate 가 오기 전이므로
+      // 진행 시각은 0 으로 두고(워치독이 건너뛴다), playingChange 에서 건다.
+      lastVideoPositionRef.current = -1;
+      lastVideoProgressAtRef.current = 0;
       isPreparingVideoRef.current = true;
       preparingVideoSeqRef.current = seq;
       activeVideoSeqRef.current = 0;
@@ -1743,9 +1787,12 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         reason?: string;
         isInitialLoad: boolean;
         hasExistingContents: boolean;
+        /** 목록이 같아도 처음부터 다시 재생한다 (어드민 새로고침) */
+        forceReplay?: boolean;
       },
     ) => {
-      const { reason, isInitialLoad, hasExistingContents } = options;
+      const { reason, isInitialLoad, hasExistingContents, forceReplay } =
+        options;
 
       if (!nextContents.length) {
         void sendDeviceLog({
@@ -1790,7 +1837,14 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         return;
       }
 
-      if (!isChanged) {
+      // 목록이 같아도 새로고침은 재생을 다시 걸어야 한다.
+      //
+      // 예전에는 여기서 그냥 돌아갔다. status 가 이미 "playing" 이면
+      // setStatus 도 값이 같아 리렌더가 없고, 재생 이펙트의 deps 중 아무것도
+      // 바뀌지 않아 **재생 루프에 손끝 하나 닿지 않았다.** 화면이 멈췄을 때
+      // 관리자가 제일 먼저 누르는 버튼이 새로고침인데 그게 아무 일도 하지
+      // 않았다는 뜻이다. 실제 복구는 앱 재시작이나 재부팅뿐이었다.
+      if (!isChanged && !forceReplay) {
         console.log("[PLAYER] playlist unchanged. keep playing");
         setStatus("playing");
         return;
@@ -1949,6 +2003,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           reason,
           isInitialLoad,
           hasExistingContents,
+          // 사람이 명시적으로 요청한 새로고침은 목록이 같아도 다시 건다.
+          forceReplay: reason === "pusher_refresh",
         });
       } catch (error) {
         const message = getErrorMessage(error);
@@ -2388,7 +2444,35 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           // 재시작하면 이 값이 메모리에서 사라지므로 디스크에 먼저 남긴다.
           // await 없이 보내면 reloadAsync 가 먼저 실행돼 저장이 유실될 수 있고,
           // 그러면 재시작 후 쿨다운이 0으로 초기화돼 재시작이 빠르게 반복된다.
-          await saveVideoAutoReloadState(now, autoReloadCountTodayRef.current);
+          const saved = await saveVideoAutoReloadState(
+            now,
+            autoReloadCountTodayRef.current,
+          );
+
+          // 저장에 실패했으면 **재시작하지 않는다.**
+          //
+          // 저장이 안 된 채 재시작하면 쿨다운도 일일 상한도 0 으로 돌아가
+          // 무한 재시작 루프가 된다. 화면이 계속 부팅 중인 기기가 되는 것보다,
+          // 지금 나오는 것을 그대로 둔 채 사람을 부르는 편이 낫다.
+          // 어드민 진단 화면이 이 로그를 "복구 포기"로 읽는다.
+          if (!saved) {
+            isAutoReloadingRef.current = false;
+
+            await sendDeviceLog({
+              deviceId,
+              eventType: "VIDEO_AUTO_RELOAD_SKIPPED",
+              level: "warn",
+              message:
+                "auto reload skipped. failed to persist reload state (would loop)",
+              url,
+              payload: {
+                lastEventType: eventType,
+                failureCount: recentFailures.length,
+              },
+            });
+
+            return;
+          }
           await sendDeviceLog({
             deviceId,
             eventType: "VIDEO_AUTO_RELOAD",
@@ -2852,11 +2936,30 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   // 위 두 트리거(복귀/네트워크 복구)로도 못 붙는 경우를 대비한 워치독.
   // 무인 운영이라 사람이 알아채기 어려우므로 주기적으로 한 번씩 확인한다.
   useEffect(() => {
+    let tick = 0;
+
     const timer = setInterval(() => {
-      if (statusSnapshotRef.current.pusherConnected) return;
+      tick += 1;
+
       if (!networkStateRef.current.isConnected) return;
 
-      void reconnectPusherRef.current("watchdog");
+      const looksConnected = statusSnapshotRef.current.pusherConnected;
+
+      // pusherConnected 만 보고 거르면 안 된다.
+      //
+      // reconnectPusher 쪽에는 "SDK 가 DISCONNECTED 를 안 알려주면 이 값이
+      // true 로 굳어 재연결이 영영 안 걸린다"는 주석이 달려 있는데, 정작
+      // 그걸 호출하는 이 워치독이 그 값으로 자기를 껐다. **막으려던 상황에서
+      // 정확히 꺼지는** 구조였다. 학교 방화벽이 유휴 웹소켓을 조용히 끊으면
+      // (FIN 없이) 상태 전이가 올라오지 않아 기기가 무기한 침묵한다.
+      //
+      // 끊긴 것으로 보이면 매분, 붙어 있는 것으로 보여도 5분에 한 번은
+      // 붙여본다. connect() 는 이미 붙어 있어도 안전하다.
+      if (looksConnected && tick % PUSHER_FORCE_RECONNECT_TICKS !== 0) return;
+
+      void reconnectPusherRef.current(
+        looksConnected ? "watchdog_periodic" : "watchdog",
+      );
     }, PUSHER_RECONNECT_CHECK_INTERVAL);
 
     return () => {
@@ -2981,6 +3084,30 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     };
   }, [deviceId]);
 
+  /**
+   * 살아 있다는 신호.
+   *
+   * 이게 없을 때는 어드민의 기기 상태가 **명령을 보냈을 때만** 갱신됐다.
+   * 그래서 조용한 기기가 정상인지 죽은 건지 구별할 수단이 아예 없었다.
+   * Quber 네이티브 호출은 하지 않는다(최대 18초가 걸리고, 여기서 알고 싶은
+   * 것은 "앱이 돌고 있는가" 하나뿐이다).
+   */
+  useEffect(() => {
+    if (!deviceId) return;
+
+    const beat = () => {
+      void updateDeviceStatus(getCurrentStatusPayloadRef.current("heartbeat"));
+    };
+
+    beat();
+
+    const timer = setInterval(beat, HEARTBEAT_INTERVAL);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [deviceId]);
+
   useEffect(() => {
     void loadPlaylist("mount");
 
@@ -3022,15 +3149,55 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     };
   }, [isOffline, videoVisible, backImageUrl, frontImageUrl, backImageFailed]);
 
+  /**
+   * 조회 오류에서 빠져나오는 유일한 길.
+   *
+   * 예전에는 setTimeout 하나였다. 재시도가 또 실패하면 loadPlaylist 가
+   * setStatus("error") 를 부르는데 **이미 "error" 라 값이 바뀌지 않는다.**
+   * 그러면 리렌더가 없고, deps 가 [status, loadPlaylist] 뿐이라 이펙트도 다시
+   * 돌지 않아 **타이머가 재무장되지 않았다.** 즉 자동 재조회가 기기 수명 동안
+   * 딱 한 번만 동작했다. 화면에는 "30초 후 자동으로 다시 조회합니다"라고
+   * 계속 떠 있는데 실제로는 다시 조회하지 않는 상태다.
+   *
+   * 학교 셋탑이 공유기보다 먼저 부팅되거나 서버가 잠깐 흔들리면 그 길로
+   * 오류 화면에 영구히 갇혔다. 무인 40대에서 사람이 가야만 풀린다.
+   *
+   * 간격은 점점 늘린다. 서버 장애가 길어질 때 40대가 30초마다 두드리면
+   * 하루 11만 건이 된다. 다시 붙으면 status 가 바뀌어 이 이펙트가 정리된다.
+   */
   useEffect(() => {
     if (status !== "error") return;
 
-    const timer = setTimeout(() => {
-      void loadPlaylist("error_auto_retry");
-    }, ERROR_RETRY_DELAY);
+    let cancelled = false;
+    let attempt = 0;
+    let timer: ReturnType<typeof setTimeout> | null = null;
+
+    const schedule = () => {
+      if (cancelled) return;
+
+      const delay = Math.min(
+        ERROR_RETRY_DELAY * 2 ** attempt,
+        ERROR_RETRY_MAX_DELAY,
+      );
+
+      timer = setTimeout(() => {
+        if (cancelled) return;
+
+        attempt += 1;
+
+        // await 하지 않는다. 서버가 헤더만 보내고 멈추는 경우처럼 요청 하나가
+        // 영영 끝나지 않으면, 기다리는 순간 재시도 사슬 자체가 끊긴다.
+        void loadPlaylist("error_auto_retry");
+
+        schedule();
+      }, delay);
+    };
+
+    schedule();
 
     return () => {
-      clearTimeout(timer);
+      cancelled = true;
+      if (timer) clearTimeout(timer);
     };
   }, [status, loadPlaylist]);
 
@@ -3374,9 +3541,35 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     activeVideoSeqRef.current = seq;
     preparingVideoSeqRef.current = 0;
 
+    // 정지 감시 시작점. 실제로 재생이 시작된 이 시점부터 센다.
+    // (여기서 걸지 않으면 준비에 오래 걸린 영상이 시작하자마자 정지로 잡힌다)
+    lastVideoProgressAtRef.current = Date.now();
+
     setVideoVisibleSafely(true);
     setImageUrlSafely("");
     unlockTransition();
+  });
+
+  /**
+   * 재생 위치가 전진하는지만 본다.
+   *
+   * `player.timeUpdateEventInterval = 1` 은 이미 켜져 있었는데 **듣는 쪽이
+   * 없었다.** 1초마다 오는 이 이벤트가 영상 구간의 유일한 생존 신호다.
+   *
+   * 뒤로 간 경우(네이티브 loop 가 0 으로 되감음)도 전진으로 친다. 그러지
+   * 않으면 영상 1개짜리 반복 재생이 매 바퀴마다 정지로 오인된다.
+   */
+  useEventListener(player, "timeUpdate", ({ currentTime }) => {
+    if (activeContentTypeRef.current !== "video") return;
+
+    const position = Number(currentTime);
+
+    if (!Number.isFinite(position)) return;
+
+    if (Math.abs(position - lastVideoPositionRef.current) < 0.05) return;
+
+    lastVideoPositionRef.current = position;
+    lastVideoProgressAtRef.current = Date.now();
   });
 
   useEventListener(player, "playToEnd", () => {
@@ -3537,9 +3730,52 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     if (status !== "playing") return;
 
     const timer = setInterval(() => {
-      if (activeContentTypeRef.current !== "image") return;
       if (isTransitioningRef.current) return;
       if (!contentsRef.current.length) return;
+
+      // ── 영상: 재생 위치가 전진하는지로 본다 ──────────────
+      //
+      // 콘텐츠가 1개뿐이어도 건너뛰지 않는다. 영상 1개짜리 기기가 바로
+      // 아무 감시도 못 받던 경우였다.
+      if (activeContentTypeRef.current === "video") {
+        if (!videoVisibleRef.current) return;
+        if (!lastVideoProgressAtRef.current) return;
+
+        const stalledMs = Date.now() - lastVideoProgressAtRef.current;
+
+        if (stalledMs <= VIDEO_STALL_TIMEOUT) return;
+
+        const stalledUrl =
+          contentsRef.current[currentIndexRef.current]?.url || "";
+
+        console.log("[PLAYER] video stall watchdog triggered:", {
+          stalledMs,
+          position: lastVideoPositionRef.current,
+          url: stalledUrl,
+        });
+
+        void sendDeviceLog({
+          deviceId,
+          eventType: "VIDEO_STALLED",
+          level: "warn",
+          message: "video position stopped advancing. moving to next content",
+          url: stalledUrl,
+          payload: {
+            stalledMs,
+            position: lastVideoPositionRef.current,
+            currentIndex: currentIndexRef.current,
+            contentsLength: contentsRef.current.length,
+          },
+        });
+
+        // 같은 정지로 10초마다 다시 찍히지 않게 기준 시각을 당겨둔다.
+        lastVideoProgressAtRef.current = Date.now();
+
+        goNextImage("video_stall_watchdog");
+        return;
+      }
+
+      if (activeContentTypeRef.current !== "image") return;
       // 콘텐츠가 1장뿐이면 같은 이미지가 오래 떠 있는 게 정상이다.
       if (contentsRef.current.length <= 1) return;
 
@@ -3578,7 +3814,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     return () => {
       clearInterval(timer);
     };
-  }, [deviceId, goNext, status]);
+  }, [deviceId, goNext, goNextImage, status]);
 
   /**
    * ── 편성 구독 ────────────────────────────────────────────────

@@ -39,11 +39,26 @@ const LOG_THROTTLE_MS = 60_000;
  * 그래서 기기당 하루 총량과 eventType별 총량을 함께 제한한다.
  * (40대 x 400건 = 16,000건으로, 상태 기록 몫을 남겨둔다)
  */
-const MAX_LOGS_PER_DAY = 400;
+const MAX_LOGS_PER_DAY = 300;
 const MAX_LOGS_PER_EVENT_TYPE_PER_DAY = 40;
+
+/**
+ * error 레벨 전용 상한. 위 총량과 **따로** 셉니다.
+ *
+ * 예전에는 info·warn·error 가 같은 400건을 나눠 썼습니다. eventType 당 40건
+ * 이므로 **10종류만 채워도 총량이 끝납니다.** 그런데 기기가 아플수록 warn 이
+ * 먼저 쏟아지고(IMAGE_LOAD_ERROR, VIDEO_START_TIMEOUT, PUSHER_CONNECTION_ERROR
+ * …), 그 뒤에 오는 VIDEO_STATUS_ERROR·VIDEO_AUTO_RELOAD 같은 **error 가 조용히
+ * 버려졌습니다.** 아플수록 가장 중요한 신호가 먼저 사라지는 구조였습니다.
+ *
+ * error 는 종류가 6개뿐(허용목록 참고)이라 별도 풀을 줘도 총량이 크게 늘지
+ * 않습니다. 기기당 하루 최대 300 + 60 = 360건, 40대면 14,400건입니다.
+ */
+const MAX_ERROR_LOGS_PER_DAY = 60;
 
 let quotaDayKey = "";
 let dailyLogCount = 0;
+let dailyErrorCount = 0;
 let dailyCountByEventType: Record<string, number> = {};
 let quotaWarnedAt = 0;
 
@@ -62,17 +77,33 @@ function getDayKey(now: number) {
  * 상한을 넘지 않았으면 true. 넘겼으면 false 를 돌려주고 호출 측에서 버린다.
  * 날짜가 바뀌면 카운터를 초기화한다.
  */
-function consumeLogQuota(eventType: string, now: number) {
+function consumeLogQuota(eventType: string, level: LogLevel, now: number) {
   const dayKey = getDayKey(now);
 
   if (dayKey !== quotaDayKey) {
     quotaDayKey = dayKey;
     dailyLogCount = 0;
+    dailyErrorCount = 0;
     dailyCountByEventType = {};
     quotaWarnedAt = 0;
   }
 
   const eventCount = dailyCountByEventType[eventType] || 0;
+
+  // error 는 자기 풀만 봅니다. info·warn 이 총량을 다 태워도 나갑니다.
+  if (level === "error") {
+    if (
+      dailyErrorCount >= MAX_ERROR_LOGS_PER_DAY ||
+      eventCount >= MAX_LOGS_PER_EVENT_TYPE_PER_DAY
+    ) {
+      return false;
+    }
+
+    dailyErrorCount += 1;
+    dailyCountByEventType[eventType] = eventCount + 1;
+
+    return true;
+  }
 
   if (
     dailyLogCount >= MAX_LOGS_PER_DAY ||
@@ -149,6 +180,11 @@ const ALLOWED_WARN_LOGS = new Set([
   // IMAGE_STUCK_WATCHDOG 은 "화면이 멈췄다"는 증상 자체의 신호라 특히 중요하다.
   "IMAGE_STUCK_WATCHDOG",
   "IMAGE_PREFETCH_FAILED",
+
+  // 영상이 "재생 중"인데 재생 위치가 20초 동안 전진하지 않은 경우.
+  // 화면은 마지막 프레임에서 얼어붙고 어드민에는 "재생 중"으로 보고되던
+  // 유일한 사각지대였다. (VIDEO_STALL_TIMEOUT 주석 참고)
+  "VIDEO_STALLED",
 
   // 콘텐츠 1개짜리 영상에서 네이티브 loop 가 동작하지 않아 폴백으로 넘어간 경우.
   // 어느 기기가 그런지 식별하기 위해 남긴다.
@@ -249,12 +285,18 @@ export async function sendDeviceLog(params: {
       return;
     }
 
-    const throttleKey = `${deviceId}:${eventType}`;
+    // 스로틀 키에 url 을 섞습니다.
+    //
+    // 예전에는 `deviceId:eventType` 이라, 플레이리스트에 깨진 영상이 3개면
+    // 60초 안에 세 번 실패해도 **로그는 1건**이었고 남는 url 도 첫 번째
+    // 것뿐이었습니다. 나머지 두 개는 존재 자체를 알 수 없었습니다.
+    // eventType 당 하루 상한은 그대로라 폭주는 여전히 막힙니다.
+    const throttleKey = `${deviceId}:${eventType}:${params.url || ""}`;
     const lastSentAt = lastSentMap[throttleKey] || 0;
 
     if (now - lastSentAt < LOG_THROTTLE_MS) return;
 
-    if (!consumeLogQuota(eventType, now)) {
+    if (!consumeLogQuota(eventType, level, now)) {
       return;
     }
 

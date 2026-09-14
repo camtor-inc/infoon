@@ -665,6 +665,21 @@ const FRONT_IMAGE_RELEASE_DELAY = 200;
 const IMAGE_CROSSFADE_DURATION = 400;
 
 /**
+ * front 이미지를 언제까지 기다렸다가 그냥 넘어갈지.
+ *
+ * 일부 Android TV 에서 `onLoadEnd` 가 아예 오지 않는다. 그걸 대비한
+ * 안전장치인데, 하나의 고정값(1.5초)으로 두면 **느린 로드까지 같이
+ * 잘라버린다.**
+ *
+ * 캐시에 올라가 있으면(prefetch 성공) 비트맵이 이미 있으므로 짧게 기다렸다
+ * 크로스페이드를 걸어도 안전하다. 캐시에 못 올렸는데 1.5초 만에 페이드를
+ * 걸면 **아직 그림이 없는 front 레이어(배경 검정)가 서서히 화면을 덮었다가
+ * 이미지가 툭 나타난다.** 실기기에서 "뚝뚝 끊긴다"고 보이던 모습이 이것이다.
+ */
+const IMAGE_COMMIT_FALLBACK_CACHED = 1500;
+const IMAGE_COMMIT_FALLBACK_UNCACHED = 5000;
+
+/**
  * 재생 목록이 실제로 바뀌었는지 비교하기 위한 서명.
  *
  * 정렬해서 비교한다. 백엔드가 플레이리스트/콘텐츠 순서를 매번 같은 순서로
@@ -720,6 +735,15 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   const [errorMessage, setErrorMessage] = useState("");
   const [pusherConnected, setPusherConnected] = useState(false);
   const [videoVisible, setVideoVisible] = useState(false);
+  /**
+   * 지금 재생 목록에 영상이 하나라도 있는지.
+   *
+   * 이미지만 재생하는 동안에도 VideoView 가 계속 붙어 있었다. 숨길 때
+   * `opacity: 0` 만 주는데, surfaceType 이 textureView 라 **투명해도 매 프레임
+   * 합성 비용을 낸다.** 400ms 크로스페이드 동안 1080p 레이어가 두 장이 아니라
+   * 세 장 합성되는 셈이라, 저사양 셋탑에서 페이드가 끊겨 보인다.
+   */
+  const [hasVideoContent, setHasVideoContent] = useState(false);
 
   const contentsRef = useRef<ContentItem[]>([]);
   const currentIndexRef = useRef(0);
@@ -739,6 +763,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     seq: number;
     url: string;
     durationMs: number;
+    /** prefetch 로 캐시에 올리는 데 성공했는지. 크로스페이드 가능 여부를 가른다. */
+    prefetched: boolean;
   } | null>(null);
   // 전환이 끝난 뒤 앞 레이어를 내리는 타이머 (FRONT_IMAGE_RELEASE_DELAY 참고)
   const frontImageReleaseTimerRef = useRef<ReturnType<
@@ -1043,12 +1069,24 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       // 같은 인덱스로 돌아오는 재시도가 이어지면 간격을 점점 늘린다.
       const willBeSameIndex = safeNextIndex === currentIndexRef.current;
 
+      // 이미지 → 이미지 전환에는 이 대기가 필요 없다.
+      //
+      // NEXT_DELAY 는 영상 플레이어를 정리할 틈을 주려고 둔 것인데 이미지끼리
+      // 넘어갈 때도 그대로 걸렸다. 그래서 **재생 시간이 끝난 뒤 300ms 동안
+      // 화면이 완전히 멈춰 있다가** 그제서야 로드·디코딩·페이드가 시작됐다.
+      // "멈췄다 → 스르륵"이 반복되니 부드럽게 이어지는 느낌이 나지 않는다.
+      const isImageToImage =
+        list[currentIndexRef.current]?.type === "image" &&
+        list[safeNextIndex]?.type === "image";
+
       const delayMs = willBeSameIndex
         ? Math.min(
             NEXT_DELAY * 2 ** sameIndexRetryRef.current,
             SAME_INDEX_RETRY_MAX_DELAY,
           )
-        : NEXT_DELAY;
+        : isImageToImage
+          ? 0
+          : NEXT_DELAY;
 
       if (willBeSameIndex && sameIndexRetryRef.current > 0) {
         console.log("[PLAYER] same index retry backoff:", {
@@ -1336,7 +1374,13 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
       const hadPreviousImage = !!currentImageUrlRef.current;
 
-      if (!hadPreviousImage) {
+      // 페이드를 걸어도 되는 건 **새 이미지가 실제로 준비돼 있을 때뿐**이다.
+      // onLoadEnd 를 받았거나(확실), 최소한 prefetch 로 캐시에 올라가 있어야
+      // 한다. 둘 다 아닌데 페이드를 걸면 검은 레이어가 화면을 덮는 것이 된다.
+      // 그럴 바엔 페이드 없이 바로 교체하는 편이 낫다.
+      const canCrossfade = reason === "on_load_end" || pending.prefetched;
+
+      if (!hadPreviousImage || !canCrossfade) {
         completeImageTransition(pending.url, pending.durationMs, pending.seq);
         return;
       }
@@ -1427,7 +1471,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         duration,
       });
 
-      await prefetchImage(url, seq, "play_image");
+      const prefetched = await prefetchImage(url, seq, "play_image");
 
       if (playSeqRef.current !== seq) return;
 
@@ -1437,17 +1481,25 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         seq,
         url,
         durationMs,
+        prefetched,
       };
 
       if (pendingImageFallbackTimerRef.current) {
         clearTimeout(pendingImageFallbackTimerRef.current);
       }
 
-      // 같은 URL이 반복되거나 특정 Android TV에서 onLoadEnd가 누락되는 경우를 대비한다.
-      // 기존 back image는 유지되므로 fallback이 동작해도 검정 화면으로 비우지는 않는다.
-      pendingImageFallbackTimerRef.current = setTimeout(() => {
-        commitPendingImage("fallback_timeout");
-      }, 1500);
+      // 같은 URL이 반복되거나 특정 Android TV에서 onLoadEnd가 누락되는 경우를
+      // 대비한다. 기존 back image는 유지되므로 fallback이 동작해도 검정 화면으로
+      // 비우지는 않는다. 캐시에 못 올린 이미지는 더 기다린다
+      // (IMAGE_COMMIT_FALLBACK_UNCACHED 주석 참고).
+      pendingImageFallbackTimerRef.current = setTimeout(
+        () => {
+          commitPendingImage("fallback_timeout");
+        },
+        prefetched
+          ? IMAGE_COMMIT_FALLBACK_CACHED
+          : IMAGE_COMMIT_FALLBACK_UNCACHED,
+      );
 
       frontImageOpacityRef.current.stopAnimation();
       frontImageOpacityRef.current.setValue(0);
@@ -1655,6 +1707,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         if (isInitialLoad || !hasExistingContents) {
           contentsRef.current = [];
           setContents([]);
+          setHasVideoContent(false);
           setStatus("empty");
         }
 
@@ -1672,6 +1725,9 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       contentsSignatureRef.current = nextSignature;
       contentsRef.current = nextContents;
       setContents(nextContents);
+      setHasVideoContent(
+        nextContents.some((content) => content.type === "video"),
+      );
 
       if (isInitialLoad || !hasExistingContents) {
         currentIndexRef.current = 0;
@@ -3716,17 +3772,19 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         />
       ) : null}
 
-      <VideoView
-        style={[
-          styles.media,
-          videoVisible ? styles.visibleMedia : styles.hiddenMedia,
-        ]}
-        player={player}
-        nativeControls={false}
-        contentFit="contain"
-        surfaceType="textureView"
-        fullscreenOptions={{ enable: true }}
-      />
+      {hasVideoContent || videoVisible ? (
+        <VideoView
+          style={[
+            styles.media,
+            videoVisible ? styles.visibleMedia : styles.hiddenMedia,
+          ]}
+          player={player}
+          nativeControls={false}
+          contentFit="contain"
+          surfaceType="textureView"
+          fullscreenOptions={{ enable: true }}
+        />
+      ) : null}
 
       {showOfflineNotice ? (
         <View style={styles.noticeOverlay}>

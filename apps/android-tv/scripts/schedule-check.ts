@@ -230,5 +230,113 @@ if (-at("2026-09-07T02:00:00").getTimezoneOffset() === 540) {
      earlyMorning.toISOString().slice(0, 10) === "2026-09-06");
 }
 
+// ── 8) 꺼둔 편성 되살리기 (fallback) ─────────────────────────
+//
+// 선생님이 캠토를 끄고 자기 콘텐츠에 기간을 걸면, 그 기간이 지난 뒤 틀 것이
+// 하나도 없어진다. 예전에는 empty 가 되어 **만료된 콘텐츠가 계속 나갔다.**
+// 지금은 꺼둔 캠토를 되살린다. "끄기"는 "다른 것이 나가는 동안만 끈다"는 뜻이다.
+
+const 캠토 = 100;
+const 자체 = 200;
+
+// 어드민(odige)이 캠토를 끌 때 만드는 stub 과 선생님의 기간 편성.
+const 선생님설정: TimeScheduleEntry[] = [
+  { id: "stub", playlistId: 캠토, startAt: "2000-01-01T00:00", endAt: "2099-12-31T23:59",
+    dailyWindow: null, weekdays: null, enabled: false },
+  { id: "mine", playlistId: 자체, startAt: "2026-09-11T09:00", endAt: "2026-09-18T18:00",
+    dailyWindow: null, weekdays: null, enabled: true },
+];
+const 배정 = [캠토, 자체];
+
+const 기간안 = resolveActivePlaylistIds(선생님설정, 배정, at("2026-09-11T12:00:00"));
+ok("기간 안: 자체만 (캠토는 꺼짐)",
+   기간안.reason === "scheduled" && 기간안.playlistIds.join() === String(자체), 기간안);
+
+// ★ 같은 날 기간 밖에도 캠토가 돌아와야 한다.
+//
+// 실기기에서 틀린 것이 드러난 지점이다. 예전에는 채우기가 먼저라서, 선생님이
+// 이미지 하나에 09:00~10:00 을 걸면 그날 편성이 그것뿐이라 "그날 가장 긴
+// 편성"(60분)으로 채우기 담당이 되어 **하루 종일 그 이미지가 나갔다.**
+const 같은날밖 = resolveActivePlaylistIds(선생님설정, 배정, at("2026-09-18T20:00:00"));
+ok("종료 당일 기간 밖: 되살린 캠토",
+   같은날밖.reason === "fallback" && 같은날밖.playlistIds.join() === String(캠토), 같은날밖);
+
+// 실기기에서 나온 그 설정 그대로 (이미지 1개, 09:00~10:00)
+const 실기기: TimeScheduleEntry[] = [
+  { id: "stub", playlistId: 캠토, startAt: "2000-01-01T00:00", endAt: "2099-12-31T23:59",
+    dailyWindow: null, weekdays: null, enabled: false },
+  { id: "img", playlistId: 자체, startAt: "2026-09-14T09:00", endAt: "2026-09-14T10:00",
+    dailyWindow: null, weekdays: null, enabled: true },
+];
+ok("실기기 케이스 09:30 — 이미지",
+   resolveActivePlaylistIds(실기기, 배정, at("2026-09-14T09:30:00")).playlistIds.join() === String(자체));
+ok("실기기 케이스 10:01 — 캠토가 돌아온다",
+   resolveActivePlaylistIds(실기기, 배정, at("2026-09-14T10:01:00")).playlistIds.join() === String(캠토));
+ok("실기기 케이스 15:00 — 캠토",
+   resolveActivePlaylistIds(실기기, 배정, at("2026-09-14T15:00:00")).playlistIds.join() === String(캠토));
+
+// ★ 기간이 완전히 지난 뒤 — 꺼둔 캠토가 돌아와야 한다.
+const 기간후 = resolveActivePlaylistIds(선생님설정, 배정, at("2026-09-25T10:00:00"));
+ok("기간 종료 후: 꺼둔 캠토가 되살아난다",
+   기간후.reason === "fallback" && 기간후.playlistIds.join() === String(캠토), 기간후);
+
+// 켜져 있는 편성이 **지금 활성**이면 그쪽이 먼저다.
+const 둘다편성: TimeScheduleEntry[] = [
+  { id: "off", playlistId: 캠토, startAt: "2000-01-01T00:00", endAt: "2099-12-31T23:59",
+    dailyWindow: null, weekdays: null, enabled: false },
+  { id: "on", playlistId: 자체, startAt: "2026-09-01T00:00", endAt: "2026-12-31T00:00",
+    dailyWindow: { start: "09:00", end: "12:00" }, weekdays: null, enabled: true },
+];
+ok("창 안이면 켜진 편성이 나온다",
+   resolveActivePlaylistIds(둘다편성, 배정, at("2026-09-25T10:00:00")).playlistIds.join() === String(자체));
+
+// 창 밖이면 채우기보다 되살리기가 먼저다.
+const 창밖 = resolveActivePlaylistIds(둘다편성, 배정, at("2026-09-25T20:00:00"));
+ok("창 밖: 채우기보다 되살리기가 먼저",
+   창밖.reason === "fallback" && 창밖.playlistIds.join() === String(캠토), 창밖);
+
+// 꺼둔 편성이 **없으면** 예전처럼 채우기가 동작해야 한다(TV 를 비워두지 않기).
+const 꺼진것없음: TimeScheduleEntry[] = [
+  { id: "on", playlistId: 자체, startAt: "2026-09-01T00:00", endAt: "2026-12-31T00:00",
+    dailyWindow: { start: "09:00", end: "12:00" }, weekdays: null, enabled: true },
+];
+const 채우기유지 = resolveActivePlaylistIds(꺼진것없음, [자체], at("2026-09-25T20:00:00"));
+ok("꺼둔 것이 없으면 채우기는 그대로 동작",
+   채우기유지.reason === "filler" && 채우기유지.playlistIds.join() === String(자체), 채우기유지);
+
+// 지난달에 끝난 편성을 끈 경우는 되살리지 않는다 — enabled 만 무시하고
+// 구간은 그대로 본다.
+const 지난편성: TimeScheduleEntry[] = [
+  { id: "old", playlistId: 캠토, startAt: "2026-08-01T00:00", endAt: "2026-08-31T00:00",
+    dailyWindow: null, weekdays: null, enabled: false },
+];
+const 지난것 = resolveActivePlaylistIds(지난편성, [캠토], at("2026-09-25T10:00:00"));
+ok("구간이 지난 꺼진 편성은 되살리지 않는다",
+   지난것.reason === "empty" && 지난것.playlistIds.length === 0, 지난것);
+
+// 요일·시간대도 그대로 본다.
+const 요일제한: TimeScheduleEntry[] = [
+  { id: "mon", playlistId: 캠토, startAt: "2026-09-01T00:00", endAt: "2026-12-31T00:00",
+    dailyWindow: null, weekdays: [1], enabled: false },
+];
+// 2026-09-25 는 금요일(5)
+ok("꺼진 편성의 요일 제한도 지킨다",
+   resolveActivePlaylistIds(요일제한, [캠토], at("2026-09-25T10:00:00")).reason === "empty");
+// 2026-09-28 은 월요일(1)
+ok("요일이 맞으면 되살린다",
+   resolveActivePlaylistIds(요일제한, [캠토], at("2026-09-28T10:00:00")).reason === "fallback");
+
+// 꺼진 편성이 여러 개면 전부 되살린다(겹침은 이어붙여 순환하는 규칙과 같다).
+const 둘다꺼짐: TimeScheduleEntry[] = [
+  { id: "a", playlistId: 캠토, startAt: "2000-01-01T00:00", endAt: "2099-12-31T23:59",
+    dailyWindow: null, weekdays: null, enabled: false },
+  { id: "b", playlistId: 자체, startAt: "2000-01-01T00:00", endAt: "2099-12-31T23:59",
+    dailyWindow: null, weekdays: null, enabled: false },
+];
+const 모두되살림 = resolveActivePlaylistIds(둘다꺼짐, 배정, at("2026-09-25T10:00:00"));
+ok("꺼진 편성이 여러 개면 전부 되살린다",
+   모두되살림.reason === "fallback" &&
+   [...모두되살림.playlistIds].sort().join() === `${캠토},${자체}`, 모두되살림);
+
 console.log(`\n${pass} passed, ${fail} failed`);
 process.exit(fail ? 1 : 0);

@@ -268,11 +268,58 @@ export function pickFillerEntry(
 export type ScheduleResolution = {
   /** 지금 재생해야 하는 플레이리스트 id 목록 */
   playlistIds: number[];
-  /** 왜 그렇게 정해졌는지 — 로그로 남겨 나중에 판단을 되짚기 위해 */
-  reason: "scheduled" | "filler" | "empty";
+  /**
+   * 왜 그렇게 정해졌는지 — 로그로 남겨 나중에 판단을 되짚기 위해.
+   *
+   *   scheduled  편성(또는 편성 없는 배정)이 지금 활성이다
+   *   fallback   활성이 없어서 **꺼둔 편성을 되살렸다** (아래 설명)
+   *   filler     되살릴 것도 없어서 그날 재생 시간이 가장 긴 편성이 채웠다
+   *   empty      채울 것조차 없다
+   */
+  reason: "scheduled" | "filler" | "fallback" | "empty";
   /** 편성 없이 계속 재생으로 간주된 플레이리스트 */
   unscheduledPlaylistIds: number[];
 };
+
+/**
+ * 꺼둔 편성을 마지막 수단으로 되살린다.
+ *
+ * **왜 필요한가**: 선생님이 캠토 콘텐츠를 끄고 자기 콘텐츠에 기간을 걸면,
+ * 그 기간이 지난 뒤 틀 것이 하나도 없어진다. 캠토는 꺼져 있고 자기 콘텐츠는
+ * 만료됐기 때문이다. 예전에는 그때 `empty` 가 되어 **만료된 콘텐츠가 계속
+ * 나갔다**(KEEP_PLAYING_WHEN_SCHEDULE_EMPTY). 지난주 콘텐츠가 학교에 계속
+ * 걸려 있는 상태다.
+ *
+ * 그래서 "끄기"의 뜻을 **"다른 것이 나가는 동안만 끈다"** 로 정했다.
+ * 나갈 것이 없어지면 꺼둔 것이라도 되살린다. 캠토는 사업상 계속 나가야 하고,
+ * 오래된 콘텐츠가 남아 있는 것보다 낫다.
+ *
+ * **앱은 "캠토"라는 개념을 모른다.** 그래서 캠토만 골라 되살리지 않고
+ * "지금 구간 안인데 꺼져 있는 편성"을 되살린다. 실제로 이 조건에 걸리는 것은
+ * 선생님이 끈 캠토(어드민이 만드는 2000~2099 stub)와 어드민이 의도적으로 끈
+ * 편성뿐이다. 어드민(odige)의 `buildTimeline` 도 같은 규칙이어야 한다.
+ *
+ * `enabled` 만 무시하고 나머지(구간·요일·시간대)는 그대로 본다. 지난달에 끝난
+ * 편성을 되살리지는 않는다.
+ *
+ * **채우기(pickFillerEntry)보다 먼저 본다.** 채우기는 "빈 시간에 TV를 비워두지
+ * 않는다"는 규칙이고 이건 "기본으로 나가야 할 것을 되돌린다"는 규칙이라,
+ * 기본이 있으면 기본이 먼저다.
+ */
+function pickDisabledFallback(
+  entries: TimeScheduleEntry[],
+  dateString: string,
+  minute: number,
+): number[] {
+  const revived = entries
+    .filter((entry) => entry.enabled === false)
+    .filter((entry) =>
+      isEntryActiveAt({ ...entry, enabled: true }, dateString, minute),
+    )
+    .map((entry) => Number(entry.playlistId));
+
+  return Array.from(new Set(revived));
+}
 
 /**
  * 지금 이 순간 재생해야 하는 플레이리스트를 정합니다.
@@ -312,6 +359,22 @@ export function resolveActivePlaylistIds(
 
   if (active.length > 0) {
     return { playlistIds: active, reason: "scheduled", unscheduledPlaylistIds };
+  }
+
+  // 꺼둔 편성을 **채우기보다 먼저** 되살린다.
+  //
+  // 순서를 거꾸로 뒀다가 실기기에서 틀린 것이 드러났다. 선생님이 캠토를 끄고
+  // 이미지 하나에 09:00~10:00 을 걸면, 10시가 지난 뒤에도 **그 이미지가 하루
+  // 종일 나갔다.** 그날 편성이 걸린 것이 그 이미지뿐이라 "그날 재생 시간이
+  // 가장 긴 편성"(60분)으로 채우기 담당이 돼버리기 때문이다.
+  //
+  // 채우기는 "빈 시간에 TV를 비워두지 않는다"는 규칙이고, 되살리기는 "기본으로
+  // 나가야 할 것을 되돌린다"는 규칙이다. **기본이 있으면 기본이 먼저다.**
+  // 꺼둔 것이 없는 기기에서는 예전처럼 채우기가 그대로 동작한다.
+  const revived = pickDisabledFallback(relevant, dateString, minute);
+
+  if (revived.length > 0) {
+    return { playlistIds: revived, reason: "fallback", unscheduledPlaylistIds };
   }
 
   const filler = pickFillerEntry(relevant, dateString);

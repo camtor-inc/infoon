@@ -66,6 +66,14 @@ export function subscribeTimeSchedule(
   const connect = () => {
     if (disposed) return;
 
+    // 이전 리스너를 반드시 끊고 새로 붙인다.
+    //
+    // Firestore 는 비복구성 오류에서 리스너를 스스로 종료하므로 대개는
+    // 무해하지만, 종료되지 않는 오류가 섞이면 리스너가 쌓이고 onChange 가
+    // 중복 호출된다(편성 ref 중복 대입, 캐시 중복 쓰기).
+    unsubscribe?.();
+    unsubscribe = null;
+
     unsubscribe = onSnapshot(
     doc(db, COLLECTION, String(deviceId)),
     (snapshot) => {

@@ -187,6 +187,21 @@ const PUSHER_RECONNECT_CHECK_INTERVAL = 60 * 1000;
 const PUSHER_FORCE_RECONNECT_TICKS = 5;
 
 /**
+ * Pusher 셋업이 실패했을 때 다시 시도하기까지의 간격(지수 백오프의 시작값).
+ *
+ * 셋업 이펙트의 deps 는 [deviceId] 인데 deviceId 는 로그아웃 전까지 바뀌지
+ * 않는다. 그래서 **셋업이 한 번 실패하면 다시 돌 트리거가 아예 없었다.**
+ * catch 에서 플래그를 되돌려 놓지만 되돌린 플래그를 볼 사람이 없었다.
+ * 재연결 워치독도 pusherRef.current 가 null 이면(= getInstance 자체가 던진
+ * 경우) 60초마다 콘솔만 찍고 아무것도 하지 않았다.
+ *
+ * 정전 복구 직후처럼 앱이 네트워크보다 먼저 뜨면 그 길로 어드민 명령이
+ * 영영 닿지 않는 기기가 된다.
+ */
+const PUSHER_SETUP_RETRY_DELAY = 30 * 1000;
+const PUSHER_SETUP_RETRY_MAX_DELAY = 10 * 60 * 1000;
+
+/**
  * 살아 있다는 신호를 남기는 주기.
  *
  * 예전에는 updateDeviceStatus 가 **어드민이 Pusher 로 명령을 보냈을 때만**
@@ -912,6 +927,12 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   const pusherChannelNamesRef = useRef<string[]>([]);
   const isPusherSetupRef = useRef(false);
   const pusherSetupKeyRef = useRef<string | null>(null);
+  /** 셋업 실패 후 다시 시도하기 위한 트리거. 늘리면 셋업 이펙트가 다시 돈다. */
+  const [pusherSetupAttempt, setPusherSetupAttempt] = useState(0);
+  const pusherSetupFailCountRef = useRef(0);
+  const pusherSetupRetryTimerRef = useRef<ReturnType<typeof setTimeout> | null>(
+    null,
+  );
 
   const loadPlaylistRef = useRef<(reason?: string) => Promise<void>>(
     async () => {},
@@ -1505,7 +1526,16 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         duration: IMAGE_CROSSFADE_DURATION,
         useNativeDriver: true,
       }).start(({ finished }) => {
-        if (!finished) return;
+        // finished 가 false 여도 seq 가 그대로면 마무리한다.
+        //
+        // completeImageTransition 은 이 재생 사이클에서 setStatus("playing"),
+        // activeContentTypeRef 갱신, unlockTransition, 재생 시간 타이머를
+        // **유일하게** 거는 지점이다. 예전에는 `if (!finished) return` 이라,
+        // 애니메이션이 중간에 끊기면 그 넷이 통째로 사라졌다. 그 시점엔
+        // pendingImageRef 도 폴백 타이머도 이미 비워진 뒤라 재시도 장치가
+        // 남지 않았다.
+        //
+        // 새 재생이 이어져서 끊긴 경우라면 seq 가 이미 바뀌어 아래에서 걸린다.
         if (playSeqRef.current !== pending.seq) return;
 
         completeImageTransition(pending.url, pending.durationMs, pending.seq);
@@ -1969,6 +1999,11 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         clearTimers();
         clearVideo();
 
+        // 진행 중이던 전환이 있으면 락을 남기고 간다. 여기서 풀지 않으면
+        // TRANSITION_LOCK_TIMEOUT(12초)이 유일한 탈출구가 되고, 그동안
+        // goNext 가 통째로 무시된다.
+        unlockTransition();
+
         setVideoVisibleSafely(false);
         setImageUrlSafely("");
         setStatus("loading");
@@ -2063,6 +2098,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       setImageUrlSafely,
       setVideoVisibleSafely,
       token,
+      unlockTransition,
     ],
   );
 
@@ -3506,6 +3542,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         }
 
         console.log("[PUSHER] setup completed:", channelNames);
+
+        pusherSetupFailCountRef.current = 0;
       } catch (error) {
         const message = getErrorMessage(error);
 
@@ -3517,6 +3555,24 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
 
         isPusherSetupRef.current = false;
         pusherSetupKeyRef.current = null;
+        pusherRef.current = null;
+
+        // 다시 돌 트리거를 직접 만든다. 이게 없으면 여기서 끝이다.
+        const retryDelay = Math.min(
+          PUSHER_SETUP_RETRY_DELAY * 2 ** pusherSetupFailCountRef.current,
+          PUSHER_SETUP_RETRY_MAX_DELAY,
+        );
+
+        pusherSetupFailCountRef.current += 1;
+
+        if (pusherSetupRetryTimerRef.current) {
+          clearTimeout(pusherSetupRetryTimerRef.current);
+        }
+
+        pusherSetupRetryTimerRef.current = setTimeout(() => {
+          pusherSetupRetryTimerRef.current = null;
+          setPusherSetupAttempt((n) => n + 1);
+        }, retryDelay);
 
         void sendDeviceLog({
           deviceId: normalizedDeviceId,
@@ -3525,6 +3581,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           message,
           payload: {
             channelNames,
+            retryDelay,
+            failCount: pusherSetupFailCountRef.current,
           },
         });
       }
@@ -3569,8 +3627,14 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       pusherChannelNamesRef.current = [];
       isPusherSetupRef.current = false;
       pusherSetupKeyRef.current = null;
+
+      if (pusherSetupRetryTimerRef.current) {
+        clearTimeout(pusherSetupRetryTimerRef.current);
+        pusherSetupRetryTimerRef.current = null;
+      }
     };
-  }, [deviceId]);
+    // pusherSetupAttempt 가 이 이펙트를 다시 도는 유일한 길이다.
+  }, [deviceId, pusherSetupAttempt]);
 
   useEventListener(player, "playingChange", ({ isPlaying }) => {
     if (!isPlaying) return;

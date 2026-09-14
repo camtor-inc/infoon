@@ -198,6 +198,29 @@ const PUSHER_FORCE_RECONNECT_TICKS = 5;
  */
 const HEARTBEAT_INTERVAL = 15 * 60 * 1000;
 
+/**
+ * 부팅 후 첫 업데이트 확인까지의 여유.
+ *
+ * 바로 확인하지 않는다. 부팅 직후는 네트워크가 아직 안 붙어 있을 수 있고,
+ * 무엇보다 **화면에 콘텐츠가 먼저 떠야** 한다. 확인·적용은 그 다음이다.
+ */
+const UPDATE_BOOT_CHECK_DELAY = 2 * 60 * 1000;
+
+/** 부팅 확인 이후, 시각을 다시 확인하는 간격. */
+const UPDATE_PERIODIC_CHECK_INTERVAL = 60 * 60 * 1000;
+
+/**
+ * 주기 확인이 실제로 업데이트를 적용하는 시간대 (기기 로컬 = KST).
+ *
+ * 업데이트를 받으면 `Updates.reloadAsync()` 로 앱이 재시작되므로 화면이
+ * 몇 초 끊긴다. 수업 중에 그러면 안 된다. 새벽에만 적용한다.
+ *
+ * 밤에 셋탑 전원을 내리는 학교는 이 창을 못 만나지만, 아침에 켜질 때
+ * 부팅 확인이 대신 잡는다. 둘이 짝이다.
+ */
+const UPDATE_QUIET_HOUR_START = 3;
+const UPDATE_QUIET_HOUR_END = 5;
+
 // 앱이 짧은 간격으로 백그라운드/포그라운드를 반복하는 기기에서, 복귀마다
 // 현재 콘텐츠를 처음부터 다시 재생하면 화면이 계속 끊긴다. 이 간격 안에
 // 다시 복귀하면 재생 재시작은 생략한다(Pusher 재연결은 그대로 시도한다).
@@ -2861,6 +2884,47 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   useEffect(() => {
     checkAndApplyUpdateRef.current = checkAndApplyUpdate;
   }, [checkAndApplyUpdate]);
+
+  /**
+   * 시간 기반 업데이트 확인.
+   *
+   * 이게 없을 때는 `checkAndApplyUpdate` 를 부르는 곳이 Pusher 이벤트
+   * 두 곳뿐이었다. 즉 **원격으로 고칠 수 있는 유일한 통로가, 고장난 통로
+   * 그 자체에 의존**했다. Pusher 가 붙지 않는 기기는 수정본을 받을 방법이
+   * 없어서 사람이 가는 것 말고는 답이 없었다.
+   *
+   * 확인은 두 번 건다.
+   *
+   *   부팅 후 2분  — 사람이 전원을 껐다 켠 직후. 죽어 있던 기기가 최신본을
+   *                  받는 지점이다. 이 시점의 재시작은 어차피 부팅 중이라
+   *                  화면이 끊길 것도 없다.
+   *   새벽 3~5시   — 몇 달째 재부팅되지 않는 기기를 위한 안전망.
+   *
+   * `checkAndApplyUpdate` 는 이름 그대로 **확인만 하는 것이 아니라
+   * 받아서 적용(재시작)까지 한다.** 그래서 낮에는 걸지 않는다.
+   */
+  useEffect(() => {
+    if (!deviceId) return;
+
+    const bootTimer = setTimeout(() => {
+      void checkAndApplyUpdateRef.current("boot");
+    }, UPDATE_BOOT_CHECK_DELAY);
+
+    const timer = setInterval(() => {
+      const hour = new Date().getHours();
+
+      if (hour < UPDATE_QUIET_HOUR_START || hour >= UPDATE_QUIET_HOUR_END) {
+        return;
+      }
+
+      void checkAndApplyUpdateRef.current("quiet_hours");
+    }, UPDATE_PERIODIC_CHECK_INTERVAL);
+
+    return () => {
+      clearTimeout(bootTimer);
+      clearInterval(timer);
+    };
+  }, [deviceId]);
 
   useEffect(() => {
     playCurrentRef.current = playCurrent;

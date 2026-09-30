@@ -17,6 +17,7 @@ import {
   View,
 } from "react-native";
 
+import { getActiveApiBase } from "../lib/apiClient";
 import { fetchDevices } from "../lib/deviceApi";
 import { sendDeviceLog, updateDeviceStatus } from "../lib/firebaseLogger";
 import {
@@ -149,6 +150,24 @@ const ERROR_RETRY_MAX_DELAY = 5 * 60 * 1000;
 // "재생할 콘텐츠가 없습니다" 상태에서 다시 조회해보는 간격.
 // 백엔드 부하를 생각해 넉넉하게 잡는다(기기 40대 x 하루 288회).
 const EMPTY_RETRY_DELAY = 5 * 60 * 1000;
+
+/**
+ * 재생 중에도 목록을 주기적으로 다시 조회하는 간격.
+ *
+ * 지금까지 콘텐츠가 바뀌는 길은 부팅 / Pusher refresh / 오류 재시도 셋뿐이었다.
+ * **Pusher 가 죽으면 콘텐츠를 영영 바꿀 수 없었다.** 어드민에서 배정을 바꿔도
+ * 기기는 예전 목록을 계속 틀고, 하트비트가 없던 시절에는 그 사실이 밖에서
+ * 보이지도 않았다. 실제로 한 기기가 5월 목록을 4개월 동안 틀었다.
+ *
+ * Pusher 자동복구를 고쳤어도 학교 방화벽이 웹소켓을 영구히 막는 경우가 남는다.
+ * 그래서 느리지만 확실한 길을 하나 더 둔다. Pusher 는 여전히 빠른 길이고
+ * 이건 안전망이라, 간격은 넉넉해도 된다.
+ *
+ * 목록이 그대로면 applyContents 가 "unchanged" 로 그냥 돌아가므로
+ * **재생에는 아무 영향이 없다.**
+ */
+const PLAYLIST_POLL_INTERVAL = 30 * 60 * 1000;
+
 const NEXT_DELAY = 300;
 
 // 영상 재생 실패가 짧은 시간 안에 반복되면(하드웨어 디코더가 한 번 망가지면
@@ -699,7 +718,7 @@ const SCHEDULE_SHADOW_INTERVAL = 30_000;
  * 문제가 생기면 이 값을 false 로 되돌리고 OTA 한 번이면 원복된다. 어드민
  * 편성 데이터를 지울 필요가 없다.
  */
-const SCHEDULE_ENABLED = false;
+const SCHEDULE_ENABLED = true;
 
 /**
  * 편성 판정 결과가 "지금 틀 게 하나도 없다"로 나왔을 때 화면을 비울지.
@@ -3232,6 +3251,12 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           isConnected: networkStateRef.current.isConnected,
           lastOfflineMs: networkStateRef.current.lastOfflineMs || null,
           lastOfflineAt: networkStateRef.current.lastOfflineAt || null,
+          // 지금 실제로 쓰고 있는 API 주소.
+          //
+          // 1순위 프록시(info-on.cloud)가 죽으면 앱이 조용히 Rails 직결로
+          // 넘어간다. 조용한 게 기기 입장에서는 맞지만, 우리는 알아야 한다.
+          // 여러 기기가 동시에 폴백으로 돌고 있으면 프록시가 죽은 것이다.
+          apiBase: getActiveApiBase(),
           checkedAtClient: Date.now(),
         },
       };
@@ -3406,6 +3431,26 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       clearInterval(timer);
     };
   }, [status, loadPlaylist]);
+
+  // 재생 중에도 목록을 주기적으로 다시 확인한다. PLAYLIST_POLL_INTERVAL 참고.
+  //
+  // loadPlaylistRef 를 쓰는 이유: loadPlaylist 를 의존성에 넣으면 그 useCallback
+  // 이 다시 만들어질 때마다 타이머가 초기화돼, 주기가 영영 안 차는 기기가 생긴다.
+  useEffect(() => {
+    if (status !== "playing") return;
+
+    const timer = setInterval(() => {
+      // 홈 화면에 나가 있는 동안은 조회하지 않는다. 돌아올 때 어차피
+      // APP_RESUMED 경로가 재생을 다시 건다.
+      if (!isAppActiveRef.current) return;
+
+      void loadPlaylistRef.current("periodic_refresh");
+    }, PLAYLIST_POLL_INTERVAL);
+
+    return () => {
+      clearInterval(timer);
+    };
+  }, [status]);
 
   useEffect(() => {
     if (!deviceId) return;

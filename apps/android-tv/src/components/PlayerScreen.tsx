@@ -280,6 +280,26 @@ const PACKAGE_NAME = "com.infoon.tv";
 const PUSHER_KEY = process.env.EXPO_PUBLIC_PUSHER_KEY || "a707a1d344893077c43d";
 const PUSHER_CLUSTER = process.env.EXPO_PUBLIC_PUSHER_CLUSTER || "ap3";
 
+/**
+ * 같은 명령을 두 번 처리하지 않기 위해 기억해두는 개수와 시간.
+ *
+ * 어드민은 명령을 **한 번만** 발행하는데(odige 의 /api/pusher/trigger 는
+ * pusher.trigger 를 1회 호출한다) 앱에는 **정확히 두 번** 들어온다.
+ * 네이티브 브리지(@pusher/pusher-websocket-react-native 1.3.5)의
+ * subscribe 가 `pusher.subscribe(channelName, this)` 와
+ * `channel.bindGlobal(this)` 로 같은 인스턴스를 두 경로에 등록하기 때문이다.
+ * 재구독으로 늘지는 않아(Set 이라 중복 제거) 항상 2배로 고정된다.
+ *
+ * 라이브러리를 고치는 대신 **앱이 같은 명령에 두 번 반응하지 않게** 한다.
+ * Pusher 자체도 exactly-once 를 보장하지 않으므로, 중복 수신은 어차피
+ * 막아야 하는 것이다.
+ *
+ * 어드민이 명령마다 실어 보내는 requestedAt 이 열쇠다. 같은 버튼을 다시
+ * 누르면 값이 달라지므로 "두 번 누른 것"은 정상적으로 두 번 처리된다.
+ */
+const PUSHER_DEDUPE_MAX_KEYS = 40;
+const PUSHER_DEDUPE_TTL = 60 * 1000;
+
 const PUSHER_REFRESH_EVENT = "refresh";
 const PUSHER_STATUS_REQUEST_EVENT = "status_request";
 const PUSHER_CHECK_UPDATE_EVENT = "check-update";
@@ -3514,6 +3534,47 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
     pusherSetupKeyRef.current = setupKey;
     pusherChannelNamesRef.current = channelNames;
 
+    // 최근에 처리한 명령. key -> 처리 시각(ms)
+    const handledEvents = new Map<string, number>();
+
+    const isDuplicateEvent = (event: PusherEvent, data: unknown) => {
+      const requestedAt =
+        data && typeof data === "object"
+          ? (data as { requestedAt?: unknown }).requestedAt
+          : undefined;
+
+      // requestedAt 이 없는 명령은 거를 근거가 없다. 그대로 처리한다.
+      if (typeof requestedAt !== "number") return false;
+
+      const key = `${event.channelName}:${event.eventName}:${requestedAt}`;
+      const now = Date.now();
+
+      for (const [oldKey, at] of handledEvents) {
+        if (now - at > PUSHER_DEDUPE_TTL) handledEvents.delete(oldKey);
+      }
+
+      if (handledEvents.has(key)) {
+        console.log("[PUSHER] duplicate event ignored:", {
+          channelName: event.channelName,
+          eventName: event.eventName,
+          requestedAt,
+        });
+
+        return true;
+      }
+
+      handledEvents.set(key, now);
+
+      // 오래된 것부터 버린다(Map 은 삽입 순서를 지킨다).
+      while (handledEvents.size > PUSHER_DEDUPE_MAX_KEYS) {
+        const oldest = handledEvents.keys().next().value;
+        if (oldest === undefined) break;
+        handledEvents.delete(oldest);
+      }
+
+      return false;
+    };
+
     const routePusherEvent = (event: PusherEvent) => {
       console.log("[PUSHER] event:", {
         channelName: event.channelName,
@@ -3534,6 +3595,8 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       }
 
       const eventData = parsePusherData(event.data);
+
+      if (isDuplicateEvent(event, eventData)) return;
 
       if (event.channelName === controlChannelName) {
         if (event.eventName === PUSHER_STATUS_REQUEST_EVENT) {

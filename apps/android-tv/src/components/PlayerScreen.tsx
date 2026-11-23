@@ -2,7 +2,11 @@ import { Pusher, PusherEvent } from "@pusher/pusher-websocket-react-native";
 import NetInfo from "@react-native-community/netinfo";
 import { useEventListener } from "expo";
 import * as Updates from "expo-updates";
-import { useVideoPlayer, VideoView } from "expo-video";
+import {
+  getCurrentVideoCacheSize,
+  useVideoPlayer,
+  VideoView,
+} from "expo-video";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -91,6 +95,8 @@ type CurrentStatusPayload = {
     runtimeVersion: string | null;
     updateId: string | null;
     isEmbeddedLaunch: boolean | null;
+    /** 받아둔 영상이 차지한 바이트. 0 이면 캐시가 안 돌고 있다는 뜻이다. */
+    videoCacheBytes: number | null;
   };
   player: {
     mode: "native";
@@ -435,12 +441,25 @@ function getQuberParams(response: unknown) {
   return {};
 }
 
+/**
+ * 캐시 사용량. 네이티브가 이 API 를 갖고 있지 않은 빌드에서도
+ * 상태 보고 전체가 깨지면 안 되므로 실패는 null 로 흘린다.
+ */
+function getVideoCacheBytes(): number | null {
+  try {
+    return getCurrentVideoCacheSize();
+  } catch {
+    return null;
+  }
+}
+
 function getAppStatusPayload() {
   return {
     channel: Updates.channel ?? null,
     runtimeVersion: Updates.runtimeVersion ?? null,
     updateId: Updates.updateId ?? null,
     isEmbeddedLaunch: Updates.isEmbeddedLaunch ?? null,
+    videoCacheBytes: getVideoCacheBytes(),
   };
 }
 
@@ -1799,8 +1818,13 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
         // await 앞에서 표시한다. (clearVideo 가 건너뛰지 않게)
         hasVideoSourceRef.current = true;
 
+        // S3 에서 매번 새로 받지 않고 기기에 받아둔 파일로 튼다.
+        // 같은 영상을 하루에도 수십 번 돌리는데 그때마다 전체를 내려받고
+        // 있었다. 캐시는 expo-video 가 기본 1GB LRU 로 들고 있고, 키에
+        // SecureRandom 접두사가 있어 URL 이 바뀌면 다른 파일로 잡힌다.
         await player.replaceAsync({
           uri: url,
+          useCaching: true,
         });
 
         if (playSeqRef.current !== seq) return;

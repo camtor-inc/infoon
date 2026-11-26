@@ -38,6 +38,29 @@ export async function saveAuth(payload: {
   ]);
 }
 
+/**
+ * 서버에 마지막으로 올린 화면 방향.
+ *
+ * 같은 값을 매번 올리지 않기 위한 것이다. 읽기 실패는 빈 문자열로 보고,
+ * 그러면 한 번 더 올린다 — 중복 전송이 안 올리는 것보다 낫다.
+ */
+export async function getSavedOrientation(): Promise<string> {
+  try {
+    return (await AsyncStorage.getItem(STORAGE_KEYS.ORIENTATION)) || "";
+  } catch (error) {
+    console.log("[STORAGE] read orientation failed:", error);
+    return "";
+  }
+}
+
+export async function saveOrientation(value: string) {
+  try {
+    await AsyncStorage.setItem(STORAGE_KEYS.ORIENTATION, value);
+  } catch (error) {
+    console.log("[STORAGE] save orientation failed:", error);
+  }
+}
+
 export type VideoAutoReloadState = {
   /** 마지막 자동 재시작 시각(ms). 없으면 0. */
   at: number;

@@ -22,7 +22,7 @@ import {
 } from "react-native";
 
 import { getActiveApiBase } from "../lib/apiClient";
-import { fetchDevices } from "../lib/deviceApi";
+import { fetchDevices, reportDeviceOrientation } from "../lib/deviceApi";
 import { sendDeviceLog, updateDeviceStatus } from "../lib/firebaseLogger";
 import {
   PlaylistBucket,
@@ -37,7 +37,9 @@ import {
   resolveActivePlaylistIds,
 } from "../lib/timeSchedule";
 import {
+  getSavedOrientation,
   getVideoAutoReloadState,
+  saveOrientation,
   saveVideoAutoReloadState,
 } from "../lib/storage";
 
@@ -3367,6 +3369,54 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       clearInterval(timer);
     };
   }, [deviceId]);
+
+  /**
+   * 측정한 화면 방향을 서버에 한 번 올린다.
+   *
+   * 등록할 때는 `"default"` 를 보낸다 — 설치 시점에는 박스가 어느 방향으로
+   * 걸릴지 앱이 모른다. 그 값이 DB 에 그대로 남아서 서버는 어느 게시판이
+   * 세로인지 모른다. 그래서 기본 플레이리스트(가로/세로)를 사람이 기억해서
+   * 배정하고 있다.
+   *
+   * 앱은 화면 크기로 안다. 부팅 때 한 번 알려준다.
+   *
+   * - **정사각이나 측정 실패는 올리지 않는다.** 모르는 것을 단정하면,
+   *   틀린 방향이 확신에 차서 어드민에 적힌다. 비워두는 편이 낫다
+   * - 마지막으로 올린 값을 디스크에 남겨 같은 값을 매번 보내지 않는다
+   * - 실패해도 재생에는 영향이 없다. 다음 부팅 때 다시 시도한다
+   */
+  useEffect(() => {
+    if (!deviceId || !token) return;
+
+    let cancelled = false;
+
+    const report = async () => {
+      const { orientation } = getCurrentDeviceOrientation();
+
+      if (orientation !== "landscape" && orientation !== "portrait") return;
+      if ((await getSavedOrientation()) === orientation || cancelled) return;
+
+      try {
+        await reportDeviceOrientation(token, deviceId, orientation);
+        if (cancelled) return;
+        await saveOrientation(orientation);
+        console.log(`[DEVICE] orientation reported: ${orientation}`);
+      } catch (error) {
+        console.log("[DEVICE] report orientation failed:", error);
+      }
+    };
+
+    /**
+     * 부팅 직후를 피한다. 로그인·플레이리스트 조회와 겹치는 데다,
+     * 그 시점의 `Dimensions.get("window")` 는 아직 최종 크기가 아닐 수 있다.
+     */
+    const timer = setTimeout(() => void report(), 30 * 1000);
+
+    return () => {
+      cancelled = true;
+      clearTimeout(timer);
+    };
+  }, [deviceId, token]);
 
   useEffect(() => {
     void loadPlaylist("mount");

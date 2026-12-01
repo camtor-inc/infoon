@@ -2,3 +2,8 @@
 .DS_Store
 **/.DS_Store
 _to_delete/
+
+# 작업하면서 생기는 것들. 저장소에 들어갈 이유가 없습니다.
+.vscode/
+Claude outputs/
+*.csv

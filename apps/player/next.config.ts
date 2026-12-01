@@ -1,5 +1,15 @@
 import type { NextConfig } from "next";
 
+/*
+ * 이 앱은 사실상 아래 rewrite 한 줄이 전부입니다. WebView 시절의 잔재인데,
+ * 지금은 셋탑박스 전부의 API 트래픽이 여기를 지나갑니다.
+ *
+ * 2026-12-01: 저장소를 camtor-inc 로 이전하면서 Vercel 의 GitHub App
+ * 연결이 끊겨 있었습니다(6월 이후 배포 0건). 다시 연결했습니다.
+ * 모노레포라 `apps/player` 안이 바뀔 때만 빌드가 돕니다 — 빈 커밋으로는
+ * 배포가 안 깨어납니다.
+ */
+
 const nextConfig: NextConfig = {
 
   /*

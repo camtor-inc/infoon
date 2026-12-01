@@ -1,0 +1,1201 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+<meta charset="UTF-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+<title>인포온 타이젠 송출 검증</title>
+
+<!--
+  webapis.js 를 head 에서 블로킹 로드하지 않습니다.
+  $WEBAPIS 치환이 실패하면 그 자리에서 페이지가 멈출 수 있어서,
+  본문을 먼저 그리고 나중에 붙입니다.
+-->
+<script>
+  /* 무슨 일이 있어도 화면에 뭔가는 남긴다. 가장 먼저 등록한다. */
+  window.onerror = function (message, src, line, col) {
+    try {
+      var box = document.getElementById("boot");
+      if (!box) {
+        box = document.createElement("div");
+        box.id = "boot";
+        document.body.appendChild(box);
+      }
+      box.style.display = "block";
+      box.innerHTML += "<div style='color:#ff6b6b'>JS 오류: " +
+        String(message) + " @" + line + ":" + col + "</div>";
+    } catch (e) {}
+    return false;
+  };
+</script>
+
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+
+  html, body {
+    width: 100%; height: 100%;
+    background: #000; color: #e8e8e8; overflow: hidden;
+    font-family: "SamsungOne", "Malgun Gothic", sans-serif;
+  }
+
+  /* object 가 못 뜨는 환경에서 흰 화면이 보이지 않도록 뒤를 깔아둡니다. */
+  #backdrop {
+    position: absolute; left: 0; top: 0;
+    width: 100%; height: 100%; background: #000; z-index: 0;
+  }
+
+  /* 부팅 단계 표시. 어디까지 갔는지 눈으로 본다. */
+  #boot {
+    position: absolute; left: 24px; top: 24px; z-index: 9;
+    font-size: 24px; line-height: 1.5; color: #5ddb8e;
+    background: rgba(0, 0, 0, 0.7); padding: 12px 16px; border-radius: 6px;
+    max-width: 50%;
+  }
+
+  /* AVPlay 는 이 object 요소 위에 하드웨어 레이어로 그립니다.
+     실제 위치·크기는 setDisplayRect 가 정하므로 여기선 전체를 덮어둡니다.
+     재생 중인 쪽을 앞으로 올립니다(삼성 샘플이 클래스로 하는 것과 같은 의도). */
+  object.av {
+    position: absolute; left: 0; top: 0;
+    width: 100%; height: 100%;
+    background: #000; z-index: 1;
+  }
+  object.av.front { z-index: 2; }
+
+  #hud {
+    position: absolute; right: 0; top: 0;
+    width: 46%; height: 100%;
+    background: rgba(0, 0, 0, 0.82);
+    border-left: 2px solid #2b2b2b;
+    display: flex; flex-direction: column;
+    font-size: 17px; line-height: 1.45;
+  }
+
+  #head { padding: 14px 18px 10px; border-bottom: 1px solid #2b2b2b; }
+  #title { font-size: 20px; font-weight: 700; color: #fff; }
+  #mode { font-size: 26px; font-weight: 700; margin-top: 4px; color: #6fd3ff; }
+  #now { color: #9a9a9a; font-size: 15px; margin-top: 2px; word-break: break-all; }
+
+  #caps { padding: 10px 18px; border-bottom: 1px solid #2b2b2b; font-size: 15px; }
+  #caps span { display: inline-block; margin-right: 14px; }
+  .yes { color: #5ddb8e; }
+  .no  { color: #ff6b6b; }
+
+  #gap { padding: 10px 18px; border-bottom: 1px solid #2b2b2b; font-size: 16px; }
+  #gap b { color: #ffd166; font-size: 22px; }
+
+  /* 재생이 실제로 흐르고 있는지 — 멈추면 숫자가 그 자리에 선다 */
+  #play {
+    padding: 10px 18px; border-bottom: 1px solid #2b2b2b;
+    font-size: 26px; font-weight: 700; color: #6fd3ff;
+  }
+  #play #pstate { color: #fff; margin-right: 12px; }
+  #play #pstall { color: #ff6b6b; margin-left: 12px; font-size: 20px; }
+
+  /* 아침에 사진 한 장으로 읽을 수 있어야 하므로 크게. */
+  #sum {
+    padding: 12px 18px; border-bottom: 1px solid #2b2b2b;
+    font-size: 21px; line-height: 1.5; color: #e8e8e8;
+    background: rgba(255, 255, 255, 0.04);
+  }
+  #sum b { color: #ffd166; }
+  #sum .big { color: #5ddb8e; font-size: 25px; font-weight: 700; }
+
+  #log { flex: 1; overflow: hidden; padding: 10px 18px; font-size: 15px; }
+  #log div { white-space: pre-wrap; word-break: break-all; margin-bottom: 2px; }
+  .t    { color: #6b6b6b; }
+  .info { color: #cfcfcf; }
+  .ok   { color: #5ddb8e; }
+  .warn { color: #ffd166; }
+  .err  { color: #ff6b6b; font-weight: 700; }
+
+  #help {
+    padding: 10px 18px; border-top: 1px solid #2b2b2b;
+    font-size: 14px; color: #8a8a8a;
+  }
+</style>
+</head>
+<body>
+
+<div id="backdrop"></div>
+
+<!--
+  이 줄이 안 보이면 index.html 이 아예 로드되지 않은 것입니다.
+  JS 와 무관하게 뜨는 정적 텍스트입니다.
+-->
+<div id="boot">1. HTML 로드됨</div>
+<!--
+  avplayer object 는 AVPlay 가 있을 때만 JS 로 만듭니다.
+  HTML 에 미리 박아두면 플러그인이 없는 삼성 내장 브라우저에서
+  렌더러가 죽습니다(실측).
+-->
+<div id="stage"></div>
+
+<div id="hud">
+  <div id="head">
+    <div id="title">인포온 타이젠 송출 검증</div>
+    <div id="mode">준비 중</div>
+    <div id="now">—</div>
+  </div>
+  <div id="caps">확인 중…</div>
+  <div id="gap">전환 공백 — 최근 <b id="gapLast">—</b> / 최대 <b id="gapMax">—</b></div>
+  <div id="play">
+    <b id="pstate">—</b>
+    <span id="ptime">—</span> / <span id="pdur">—</span>
+    <span id="pstall"></span>
+  </div>
+  <div id="sum">밤샘 요약 준비 중…</div>
+  <div id="log"></div>
+  <div id="help">
+    1·2·3 모드 · ENTER 시작 · 0 정지 · 4 로그지우기<br />
+    <b>5 미리준비 끄기/켜기</b> · <b>6 한 영상만 반복</b> (바꾼 뒤 0 → ENTER)<br />
+    B 단일 · C 더블버퍼+StillMode · D C+로컬다운로드
+  </div>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  /* ------------------------------------------------------------------
+   * 설정 — URL 로 바꿀 수 있습니다. TV 에서 타이핑하기 어려우므로
+   * URL 런처 주소에 붙여서 넣으십시오.
+   *
+   *   ?mode=C&v=https://....mp4,https://....mp4
+   *   &ahead=0   다음 영상 미리 준비 끄기 (C/D 에서 비교용)
+   * ---------------------------------------------------------------- */
+
+  var DEFAULT_PLAYLIST = [
+    "https://s3.ap-northeast-2.amazonaws.com/onldo/digital_contents/13_safe.mp4",
+    "https://s3.ap-northeast-2.amazonaws.com/onldo/digital_contents/12_safe.mp4",
+    "https://s3.ap-northeast-2.amazonaws.com/onldo/digital_contents/10_safe.mp4"
+  ];
+
+  function query() {
+    var out = {};
+    var raw = String(location.search || "").replace(/^\?/, "");
+    if (!raw) return out;
+    var parts = raw.split("&");
+    for (var i = 0; i < parts.length; i++) {
+      var kv = parts[i].split("=");
+      if (!kv[0]) continue;
+      out[decodeURIComponent(kv[0])] = decodeURIComponent(kv[1] || "");
+    }
+    return out;
+  }
+
+  var Q = query();
+  var PLAYLIST = Q.v ? Q.v.split(",").filter(Boolean) : DEFAULT_PLAYLIST;
+  var MODE = (Q.mode || "C").toUpperCase();
+  var PREPARE_AHEAD = Q.ahead === "1";   // 기본 끔 — 켜면 재생이 멈춥니다
+
+  /**
+   * 화면 전체. 이 TV 는 세로로 설치돼 있어서 1920x1080 을 박아두면
+   * 영상이 화면 밖으로 나갑니다. 실제 크기를 읽어서 씁니다.
+   */
+  var RECT = { x: 0, y: 0, w: 1920, h: 1080 };
+
+  function computeRect() {
+    var w = window.innerWidth || (window.screen && screen.width) || 1920;
+    var h = window.innerHeight || (window.screen && screen.height) || 1080;
+    RECT = { x: 0, y: 0, w: w, h: h };
+  }
+
+  /* ------------------------------------------------------------------
+   * 원격 로그
+   *
+   * TV 가 멀리 있어서 화면을 볼 수 없습니다. 맥의 http.server 로 요청을
+   * 쏘면 터미널 로그에 그대로 찍힙니다. 404 가 나도 상관없습니다 —
+   * 요청이 기록되는 것 자체가 목적입니다.
+   *
+   * 응답을 안 쓰므로 Image 로 보냅니다. CORS 에 걸리지 않습니다.
+   * ---------------------------------------------------------------- */
+
+  var LOG_URL = "http://192.168.123.219:8080/__log";
+  var logSeq = 0;
+
+  function remote(message) {
+    try {
+      // 한글은 퍼센트 인코딩되어 터미널에서 안 읽히므로 ASCII 만 남깁니다.
+      // 중요한 값에는 [TAG] 를 붙여뒀습니다.
+      var ascii = String(message)
+        .replace(/[^\x20-\x7E]/g, "")
+        .replace(/\s+/g, " ")
+        .replace(/^\s+|\s+$/g, "");
+
+      logSeq += 1;
+      var img = new Image();
+      img.src = LOG_URL + "?n=" + logSeq + "&m=" + encodeURIComponent(ascii || "-");
+    } catch (e) {}
+  }
+
+  /* ------------------------------------------------------------------
+   * 화면 로그 — TV 에는 개발자도구가 없으므로 이게 유일한 관찰 수단입니다.
+   * ---------------------------------------------------------------- */
+
+  var logEl = document.getElementById("log");
+  var startedAt = Date.now();
+  var lines = [];
+
+  function stamp() {
+    var d = new Date();
+    function p(n, w) { n = String(n); while (n.length < (w || 2)) n = "0" + n; return n; }
+    var rel = ((Date.now() - startedAt) / 1000).toFixed(1);
+    return p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds()) +
+           " (+" + rel + "s)";
+  }
+
+  function log(level, message) {
+    var row = document.createElement("div");
+    row.className = level;
+    row.innerHTML = '<span class="t">' + stamp() + "</span>  " + escapeHtml(message);
+    // 최신이 맨 위입니다. TV 에는 스크롤 수단이 없어서, 아래로 쌓으면
+    // 정작 봐야 할 마지막 줄이 화면 밖으로 밀려납니다.
+    lines.unshift(row);
+    logEl.insertBefore(row, logEl.firstChild);
+    while (lines.length > 40) { logEl.removeChild(lines.pop()); }
+    try { console.log("[TIZEN-CHECK] " + message); } catch (e) {}
+    remote(message);
+  }
+
+  function escapeHtml(s) {
+    return String(s)
+      .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+      .replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  }
+
+  /**
+   * 에러를 통째로 남깁니다. 요약하면 원인을 놓칩니다 —
+   * 5월에 실패한 이유를 아직 모르는 상태이므로 전문이 필요합니다.
+   */
+  function dump(value) {
+    if (value === null || value === undefined) return String(value);
+    if (typeof value === "string") return value;
+    try {
+      var seen = [];
+      var text = JSON.stringify(value, function (k, v) {
+        if (typeof v === "object" && v !== null) {
+          if (seen.indexOf(v) >= 0) return "[circular]";
+          seen.push(v);
+        }
+        return v;
+      });
+      if (text && text !== "{}") return text;
+    } catch (e) {}
+    var parts = [];
+    for (var key in value) {
+      try { parts.push(key + "=" + String(value[key])); } catch (e) {}
+    }
+    return parts.length ? parts.join(" ") : String(value);
+  }
+
+  /* ------------------------------------------------------------------
+   * 1단계 — 이 환경에서 무엇을 쓸 수 있는가
+   *
+   * URL 런처로 띄우면 `tizen.*` 은 대개 막힙니다(권한은 wgt 의 config.xml
+   * 에서만 선언할 수 있음). 그래서 D(로컬 다운로드)는 패키징이 필요할 수
+   * 있는데, 그 판정을 여기서 바로 합니다.
+   * ---------------------------------------------------------------- */
+
+  function has(path) {
+    var cur = window;
+    var segs = path.split(".");
+    for (var i = 0; i < segs.length; i++) {
+      if (!cur || typeof cur[segs[i]] === "undefined") return false;
+      cur = cur[segs[i]];
+    }
+    return true;
+  }
+
+  /** webapis.js 를 붙인 뒤에 재야 하므로 실행 시점에 채웁니다. */
+  var CAP = {};
+
+  function probe() {
+    CAP = {
+      webapis: has("webapis"),
+      avplay: has("webapis.avplay"),
+      avplaystore: has("webapis.avplaystore"),
+      tizen: has("tizen"),
+      download: has("tizen.download"),
+      filesystem: has("tizen.filesystem"),
+      productinfo: has("webapis.productinfo")
+    };
+  }
+
+  function renderCaps() {
+    var el = document.getElementById("caps");
+    var html = "";
+    var keys = ["webapis", "avplay", "avplaystore", "tizen", "download", "filesystem"];
+    for (var i = 0; i < keys.length; i++) {
+      var k = keys[i];
+      html += '<span class="' + (CAP[k] ? "yes" : "no") + '">' +
+              (CAP[k] ? "O " : "X ") + k + "</span>";
+    }
+    el.innerHTML = html;
+  }
+
+  function reportDevice() {
+    log("info", "모드 " + MODE + " · 콘텐츠 " + PLAYLIST.length + "개 · 미리준비 " +
+                (PREPARE_AHEAD ? "켬" : "끔"));
+    log("info", "UA " + navigator.userAgent);
+
+    if (!CAP.productinfo) return;
+    try {
+      var pi = window.webapis.productinfo;
+      var bits = [];
+      if (typeof pi.getModelCode === "function") bits.push("model=" + pi.getModelCode());
+      if (typeof pi.getFirmware === "function") bits.push("firmware=" + pi.getFirmware());
+      if (typeof pi.getVersion === "function") bits.push("version=" + pi.getVersion());
+      if (bits.length) log("info", "기기 " + bits.join(" "));
+    } catch (e) {
+      log("warn", "productinfo 읽기 실패: " + dump(e));
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 전환 공백 측정
+   *
+   * onstreamcompleted 가 온 순간부터, 다음 영상의 재생 시간이 실제로
+   * 흐르기 시작할 때까지의 간격입니다. 눈에 보이는 검은 화면의 길이와
+   * 거의 같습니다.
+   * ---------------------------------------------------------------- */
+
+  var completedAt = 0;
+  var gapMax = 0;
+
+  function markCompleted() { completedAt = Date.now(); }
+
+  function markFirstFrame(who) {
+    if (!completedAt) return;
+    var gap = Date.now() - completedAt;
+    completedAt = 0;
+    if (gap > gapMax) gapMax = gap;
+    stat(autoPhase).gaps.push(gap);
+    document.getElementById("gapLast").textContent = gap + "ms";
+    document.getElementById("gapMax").textContent = gapMax + "ms";
+    log(gap > 400 ? "warn" : "ok", "[GAP] " + gap + "ms " + who);
+  }
+
+  /* ------------------------------------------------------------------
+   * 재생 감시 — 영상이 실제로 흐르고 있는가
+   *
+   * 리스너만 믿으면 "떴다가 멈추는" 상황을 못 봅니다. 재생 시작 이벤트는
+   * 한 번 오고 끝이기 때문입니다. 1초마다 직접 물어봅니다.
+   * ---------------------------------------------------------------- */
+
+  var STALL_WARN_MS = 3000;
+  /** 재생이 아예 시작되지 않는 경우. 옛 tv-play.html 의 12초와 맞췄다. */
+  var START_TIMEOUT_MS = 12000;
+
+  var watchTimer = null;
+  var tickCount = 0;
+  var lastTimeMs = -1;
+  var lastMoveAt = 0;
+  var startedAtMs = 0;
+  var everMoved = false;
+  var stallLogged = false;
+
+  function fmt(ms) {
+    if (typeof ms !== "number" || isNaN(ms) || ms < 0) return "—";
+    var total = Math.floor(ms / 1000);
+    var m = Math.floor(total / 60);
+    var s = total % 60;
+    return m + ":" + (s < 10 ? "0" : "") + s + "." + Math.floor((ms % 1000) / 100);
+  }
+
+  function ask(fn, fallback) {
+    try { return fn(); } catch (e) { return fallback; }
+  }
+
+  function startWatch() {
+    stopWatch();
+    tickCount = 0;
+    lastTimeMs = -1;
+    lastMoveAt = Date.now();
+    startedAtMs = Date.now();
+    everMoved = false;
+    stallLogged = false;
+    watchTimer = setInterval(tick, 1000);
+  }
+
+  function stopWatch() {
+    if (watchTimer) { clearInterval(watchTimer); watchTimer = null; }
+    document.getElementById("pstall").textContent = "";
+  }
+
+  function tick() {
+    var p = players[activeSlot];
+    if (!p) return;
+
+    var state = ask(function () { return p.api.getState(); }, "?");
+    var cur = ask(function () { return p.api.getCurrentTime(); }, -1);
+    var dur = ask(function () { return p.api.getDuration(); }, -1);
+
+    tickCount += 1;
+    // 24시간이면 2초마다 보낼 경우 43,000줄이 됩니다. 고정 구간은 30초로.
+    if (tickCount % (locked ? 30 : 2) === 0) {
+      remote("[HB] ph=" + (autoPhase + 1) + " " + p.name + " " + state +
+             " t=" + fmt(cur) + " d=" + fmt(dur));
+    }
+    if (tickCount % 2 === 0) renderSummary();
+
+    document.getElementById("pstate").textContent = state;
+    document.getElementById("ptime").textContent = fmt(cur);
+    document.getElementById("pdur").textContent = fmt(dur);
+
+    if (cur !== lastTimeMs && cur > 0) {
+      lastTimeMs = cur;
+      lastMoveAt = Date.now();
+      everMoved = true;
+      if (stallLogged) {
+        stallLogged = false;
+        document.getElementById("pstall").textContent = "";
+        log("ok", "[RESUME] " + p.name + " " + fmt(cur));
+      }
+      return;
+    }
+
+    if (stallLogged) return;
+
+    // 아직 한 번도 안 움직였다면 "멈춤"이 아니라 "시작 실패"다.
+    if (!everMoved) {
+      if (Date.now() - startedAtMs >= START_TIMEOUT_MS) {
+        stallLogged = true;
+        stat(autoPhase).fails += 1;
+        stat(autoPhase).lastFail = "NOSTART " + new Date().toTimeString().slice(0, 8);
+        document.getElementById("pstall").textContent = "시작 실패";
+        log("err", "[NOSTART] " + p.name + " state=" + state +
+                   " dur=" + fmt(dur) + " after=" +
+                   Math.round(START_TIMEOUT_MS / 1000) + "s");
+        nextPhase();
+      }
+      return;
+    }
+
+    var stuck = Date.now() - lastMoveAt;
+
+    if (stuck >= STALL_WARN_MS) {
+      stallLogged = true;
+      stat(autoPhase).fails += 1;
+      stat(autoPhase).lastFail = "STALL " + new Date().toTimeString().slice(0, 8);
+      document.getElementById("pstall").textContent = "멈춤";
+      log("err", "[STALL] " + p.name + " at=" + fmt(cur) + " state=" + state +
+                 " dur=" + fmt(dur) + " stuck=" + Math.round(stuck / 1000) + "s");
+      nextPhase();
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 자동 실험
+   *
+   * 리모컨 키가 앱으로 안 들어오는 기기가 있어서, 조합을 스스로 바꿔가며
+   * 돌립니다. 멈추거나 시작에 실패하면 다음 조합으로 넘어갑니다.
+   * ---------------------------------------------------------------- */
+
+  /**
+   * 미리 준비(재생 중 두 번째 prepare)는 뺐습니다. 실측 결과 그 순간
+   * 재생 중인 플레이어가 PAUSED 로 떨어집니다 — 디코더가 하나입니다.
+   *
+   * 조합마다 90초씩 돌고, 마지막까지 가면 처음으로 돌아갑니다. 설치 한 번으로
+   * 네 조합의 전환 공백을 반복해서 잴 수 있습니다.
+   */
+  var AUTO_PHASES = [
+    { label: "C 더블버퍼+StillMode",  mode: "C", local: false },
+    { label: "B 단일플레이어",         mode: "B", local: false },
+    { label: "B 단일+로컬캐시",        mode: "B", local: true  },
+    { label: "C 더블버퍼+로컬캐시",    mode: "C", local: true  }
+  ];
+
+  /**
+   * 앞 20분(조합당 5분)은 비교, 그 뒤로는 가장 잘 된 조합 하나로 고정해서
+   * 밤새 반복합니다. 장시간 안정성이 24시간 테스트의 목적입니다.
+   */
+  var COMPARE_MS = 5 * 60 * 1000;
+  var LOCK_SUMMARY_MS = 5 * 60 * 1000;
+
+  var phaseTimer = null;
+  var summaryTimer = null;
+  var useLocal = false;
+  var locked = false;
+  var bootedAt = Date.now();
+
+  /** 조합별 누적. 고정 구간에서는 선택된 조합에만 계속 쌓입니다. */
+  var stats = [];
+
+  function stat(i) {
+    if (!stats[i]) stats[i] = { gaps: [], plays: 0, fails: 0, lastFail: "" };
+    return stats[i];
+  }
+
+  function agg(g) {
+    if (!g.length) return null;
+    var min = g[0], max = g[0], sum = 0;
+    for (var i = 0; i < g.length; i++) {
+      if (g[i] < min) min = g[i];
+      if (g[i] > max) max = g[i];
+      sum += g[i];
+    }
+    return { n: g.length, min: min, avg: Math.round(sum / g.length), max: max };
+  }
+
+  function hhmm(ms) {
+    var m = Math.floor(ms / 60000);
+    return Math.floor(m / 60) + "시간 " + (m % 60) + "분";
+  }
+
+  /** 원격 로그용. 한글이 섞이면 터미널에서 안 읽힙니다. */
+  function hhmmAscii(ms) {
+    var m = Math.floor(ms / 60000);
+    return Math.floor(m / 60) + "h" + (m % 60) + "m";
+  }
+
+  function renderSummary() {
+    var el = document.getElementById("sum");
+    if (!el) return;
+
+    var ph = AUTO_PHASES[autoPhase] || { label: "-" };
+    var st = stat(autoPhase);
+    var a = agg(st.gaps);
+
+    var html = "<div class='big'>" +
+      (locked ? "밤샘 고정 — " : "비교 중 — ") + ph.label + "</div>" +
+      "경과 <b>" + hhmm(Date.now() - bootedAt) + "</b> · " +
+      "전환 <b>" + st.gaps.length + "회</b> · 실패 <b>" + st.fails + "회</b><br>" +
+      "전환 공백 " + (a ? "최소 <b>" + a.min + "</b> / 평균 <b>" + a.avg +
+                        "</b> / 최대 <b>" + a.max + "</b> ms" : "—");
+
+    if (st.lastFail) html += "<br>마지막 실패: " + st.lastFail;
+
+    if (locked) {
+      html += "<hr style='border:0;border-top:1px solid #2b2b2b;margin:8px 0'>";
+      for (var i = 0; i < AUTO_PHASES.length; i++) {
+        var b = agg(stat(i).gaps);
+        html += AUTO_PHASES[i].label + " — " +
+                (b ? "n=" + b.n + " 평균 " + b.avg + "ms" : "데이터 없음") +
+                " 실패 " + stat(i).fails + "<br>";
+      }
+    }
+
+    el.innerHTML = html;
+  }
+
+  var autoMode = true;
+  var autoPhase = -1;
+
+  function phaseSummary() {
+    var st = stat(autoPhase);
+    var a = agg(st.gaps);
+    log("warn", "[SUMMARY] ph=" + (autoPhase + 1) +
+                " plays=" + st.plays + " fails=" + st.fails +
+                (a ? " n=" + a.n + " min=" + a.min + " avg=" + a.avg + " max=" + a.max
+                   : " n=0"));
+  }
+
+  /**
+   * 비교가 끝나면 가장 나은 조합 하나를 골라 밤새 그것만 돌립니다.
+   * 기준: 재생이 된 적이 있고 → 실패가 적고 → 전환 공백 평균이 낮은 것.
+   */
+  function chooseBest() {
+    /**
+     * 순서대로 거릅니다.
+     *  1. 전환까지 성공한 조합(gaps 가 있는 것)을 무조건 우선
+     *  2. 그 안에서 실패가 적은 것
+     *  3. 그 안에서 전환 공백 평균이 낮은 것
+     * 전환에 성공한 조합이 하나도 없으면 재생이라도 된 것 중 실패가 적은 것.
+     */
+    var best = -1, bestKey = null;
+
+    for (var i = 0; i < AUTO_PHASES.length; i++) {
+      var st = stat(i);
+      if (!st.plays) continue;
+
+      var a = agg(st.gaps);
+      var key = [a ? 0 : 1, st.fails, a ? a.avg : 1e9];
+
+      if (best < 0 ||
+          key[0] < bestKey[0] ||
+          (key[0] === bestKey[0] && key[1] < bestKey[1]) ||
+          (key[0] === bestKey[0] && key[1] === bestKey[1] && key[2] < bestKey[2])) {
+        best = i; bestKey = key;
+      }
+    }
+
+    if (best < 0) best = 1;   // 전부 실패했으면 단일 플레이어로
+
+    var bestFails = bestKey ? bestKey[1] : "-";
+    var bestAvg = (bestKey && bestKey[2] !== 1e9) ? bestKey[2] : "-";
+
+    locked = true;
+    log("warn", "[LOCKED] ph=" + (best + 1) + " " + AUTO_PHASES[best].label +
+                " fails=" + bestFails + " avg=" + (bestAvg === 1e9 ? "-" : bestAvg));
+
+    if (summaryTimer) clearInterval(summaryTimer);
+    summaryTimer = setInterval(function () {
+      phaseSummary();
+      log("info", "[UPTIME] " + hhmmAscii(Date.now() - bootedAt));
+    }, LOCK_SUMMARY_MS);
+
+    return best;
+  }
+
+  function applyPhase(i) {
+    var ph = AUTO_PHASES[i];
+    autoPhase = i;
+    MODE = ph.mode;
+    PREPARE_AHEAD = false;
+    singleOnly = false;
+    useLocal = ph.local;
+    stat(i);
+    document.getElementById("mode").textContent =
+      (locked ? "고정 " : "") + "[" + (i + 1) + "/" + AUTO_PHASES.length + "] " + ph.label;
+    log("warn", "[PHASE" + (i + 1) + "] " + ph.label + (locked ? " (고정)" : ""));
+    renderSummary();
+
+    if (phaseTimer) clearTimeout(phaseTimer);
+    // 고정 구간에서는 시간으로 넘기지 않습니다. 밤새 이것만 돕니다.
+    if (locked) return;
+
+    phaseTimer = setTimeout(function () {
+      if (!autoMode) return;
+      log("info", "[PHASEEND] ph=" + (autoPhase + 1));
+      nextPhase();
+    }, COMPARE_MS);
+  }
+
+  var advancing = false;
+
+  function nextPhase() {
+    if (!autoMode || advancing) return;
+    advancing = true;
+    setTimeout(function () { advancing = false; }, 500);
+
+    phaseSummary();
+    stop();
+
+    if (locked) {
+      // 밤새 돌다가 실패해도 절대 멈추지 않습니다. 같은 조합으로 다시 시작.
+      log("warn", "[RESTART] ph=" + (autoPhase + 1));
+      setTimeout(function () { if (autoMode) start(); }, 5000);
+      return;
+    }
+
+    var next = autoPhase + 1;
+    if (next >= AUTO_PHASES.length) next = chooseBest();
+
+    applyPhase(next);
+    setTimeout(function () { if (autoMode) start(); }, 2000);
+  }
+
+  /* ------------------------------------------------------------------
+   * 플레이어
+   * ---------------------------------------------------------------- */
+
+  var index = 0;
+  var running = false;
+  /** 조합이 바뀌면 올라갑니다. 늦게 돌아온 옛 콜백을 무시하는 데 씁니다. */
+  var runGen = 0;
+  var players = [];
+  var activeSlot = 0;
+  /** 이미 prepare 까지 끝난 슬롯. -1 이면 없음. */
+  var readySlot = -1;
+  var localPaths = {};
+
+  function newPlayer(name) {
+    var api;
+    if (CAP.avplaystore) {
+      api = window.webapis.avplaystore.getPlayer();
+    } else if (CAP.avplay) {
+      // avplaystore 가 없는 펌웨어. 단일 인스턴스만 가능하므로 C/D 는 못 씁니다.
+      api = window.webapis.avplay;
+    } else {
+      return null;
+    }
+    return { name: name, api: api, started: false };
+  }
+
+  function listenerFor(slot) {
+    var p = players[slot];
+    return {
+      onbufferingstart: function () { log("info", p.name + " 버퍼링 시작"); },
+      onbufferingprogress: function () {},
+      onbufferingcomplete: function () { log("info", p.name + " 버퍼링 완료"); },
+      oncurrentplaytime: function (time) {
+        if (!p.started && Number(time) > 0) {
+          p.started = true;
+          stat(autoPhase).plays += 1;
+          log("ok", "[PLAYING] " + p.name + " 송출 시작");
+          markFirstFrame(p.name);
+        }
+      },
+      onstreamcompleted: function () {
+        log("info", p.name + " 콘텐츠 끝");
+        markCompleted();
+        try { advance(slot); } catch (e) { log("err", "[ADVFAIL] " + dump(e)); }
+      },
+      onerror: function (type) { log("err", "[AVERR] " + p.name + " " + dump(type)); },
+      onevent: function (type, data) {
+        if (String(type).indexOf("ERROR") >= 0) log("err", p.name + " " + type + " " + dump(data));
+        else log("info", p.name + " " + type + " " + dump(data));
+      },
+      ondrmevent: function (e, d) { log("warn", p.name + " drm " + dump(e) + " " + dump(d)); }
+    };
+  }
+
+  /** 전환을 변수에서 빼고 한 영상만 반복해서 보고 싶을 때 쓴다. */
+  var singleOnly = false;
+
+  function sourceFor(i) {
+    var url = PLAYLIST[singleOnly ? 0 : i % PLAYLIST.length];
+    if (useLocal && localPaths[url]) return localPaths[url];
+    return url;
+  }
+
+  function shortName(src) {
+    var s = String(src);
+    var cut = s.lastIndexOf("/");
+    return cut >= 0 ? s.slice(cut + 1) : s;
+  }
+
+  var PREPARE_TIMEOUT_MS = 20000;
+
+  /**
+   * open → setListener → setDisplayRect → prepareAsync. play 는 하지 않습니다.
+   *
+   * **반드시 prepareAsync 를 씁니다.** 삼성 공식 문서가 경고하듯 동기
+   * `prepare()` 는 UI 스레드를 붙잡아서, 네트워크 스트림을 여는 동안 화면이
+   * 통째로 얼어붙습니다(실측: 부팅 5단계에서 정지). 삼성 샘플이 동기를 쓰는
+   * 것은 로컬 파일 기준입니다.
+   */
+  function stage(slot, i, onReady, onFail) {
+    var p = players[slot];
+    var src = sourceFor(i);
+    var settled = false;
+    var gen = runGen;
+
+    function ready() {
+      if (settled || gen !== runGen) return;
+      settled = true;
+      log("info", "[STAGED] " + p.name + " " + shortName(src));
+      if (onReady) onReady();
+    }
+
+    function fail(why) {
+      if (settled || gen !== runGen) return;
+      settled = true;
+      stat(autoPhase).fails += 1;
+      stat(autoPhase).lastFail = "PREPARE " + new Date().toTimeString().slice(0, 8);
+      log("err", "[PREPAREFAIL] " + p.name + " " + shortName(src) + " " + why);
+      if (onFail) onFail();
+    }
+
+    try {
+      p.started = false;
+      p.api.open(src);
+      p.api.setListener(listenerFor(slot));
+      p.api.setDisplayRect(RECT.x, RECT.y, RECT.w, RECT.h);
+      log("info", "[OPEN] " + p.name + " " + shortName(src));
+    } catch (e) {
+      fail("open " + dump(e));
+      return;
+    }
+
+    setTimeout(function () { fail("timeout " + (PREPARE_TIMEOUT_MS / 1000) + "s"); },
+               PREPARE_TIMEOUT_MS);
+
+    try {
+      if (typeof p.api.prepareAsync === "function") {
+        p.api.prepareAsync(ready, function (e) { fail("async " + dump(e)); });
+      } else {
+        // prepareAsync 가 없는 펌웨어. 동기로 가되 그 사실을 남깁니다.
+        log("warn", "[SYNCPREPARE] prepareAsync 없음 — 동기 prepare 사용");
+        p.api.prepare();
+        ready();
+      }
+    } catch (e) {
+      fail("prepare " + dump(e));
+    }
+  }
+
+  /**
+   * 재생 중인 플레이어의 object 를 앞으로 올립니다.
+   *
+   * AVPlay 는 하드웨어 레이어에 그리므로 이게 영향이 없을 수도 있지만,
+   * 두 플레이어가 전부 전체화면이라 겹칩니다. 삼성 샘플도 클래스를 바꿔
+   * 가며 제어합니다. 영향이 있는지 자체가 내일 확인할 항목입니다.
+   */
+  function bringToFront(slot) {
+    var objs = document.querySelectorAll("object.av");
+    for (var i = 0; i < objs.length; i++) {
+      objs[i].className = i === slot ? "av front" : "av";
+    }
+  }
+
+  function startSlot(slot) {
+    var p = players[slot];
+    try { p.api.setVideoStillMode("false"); } catch (e) {}
+    p.api.play();
+    activeSlot = slot;
+    bringToFront(slot);
+    // 전환 때마다 감시를 새로 겁니다. 안 그러면 이미 닫힌 플레이어를 보고
+    // 멈춤으로 오판합니다(실측).
+    startWatch();
+    document.getElementById("now").textContent =
+      "[" + (index % PLAYLIST.length) + "] " + shortName(sourceFor(index));
+  }
+
+  function hardStop(slot) {
+    var p = players[slot];
+    if (!p) return;
+    try { p.api.stop(); } catch (e) {}
+    try { p.api.close(); } catch (e) {}
+    p.started = false;
+  }
+
+  /** 현재 콘텐츠가 끝났을 때 다음으로 넘어갑니다. */
+  function advance(fromSlot) {
+    if (!running) return;
+
+    // 전환하는 동안은 감시를 멈춥니다. 새 플레이어가 play 되면 다시 걸립니다.
+    stopWatch();
+    index += 1;
+
+    if (MODE === "B") {
+      // 단일 플레이어. 끝난 뒤에야 다음을 열 수 있습니다.
+      hardStop(fromSlot);
+      stage(fromSlot, index,
+            function () { startSlot(fromSlot); },
+            nextPhase);
+      return;
+    }
+
+    // C/D — 끝난 플레이어의 마지막 프레임을 붙잡아 두고 다른 쪽을 올립니다.
+    var p = players[fromSlot];
+    try { p.api.setVideoStillMode("true"); } catch (e) {
+      log("warn", "setVideoStillMode 실패: " + dump(e));
+    }
+    try { p.api.stop(); } catch (e) { log("warn", "stop 실패: " + dump(e)); }
+
+    var next = fromSlot === 0 ? 1 : 0;
+    var wasReady = readySlot === next;
+    readySlot = -1;
+
+    if (wasReady) {
+      startSlot(next);
+      try { p.api.close(); } catch (e) {}
+      if (PREPARE_AHEAD) prepareNext();
+      return;
+    }
+
+    // 미리 준비해두지 못했으면 지금 엽니다(= 공백이 길어집니다).
+    try { p.api.close(); } catch (e) {}
+    stage(next, index, function () {
+      startSlot(next);
+      if (PREPARE_AHEAD) prepareNext();
+    }, nextPhase);
+  }
+
+  /**
+   * 다음 콘텐츠를 재생 중에 미리 열어둡니다.
+   *
+   * 삼성 공식 샘플은 끝난 뒤에 여는데, 그러면 네트워크가 느릴 때 공백이
+   * 그대로 드러납니다. 미리 여는 쪽이 유리할 것으로 보지만 동시에 두 개를
+   * 준비할 수 있는지는 기기마다 다를 수 있어 `?ahead=0` 으로 끄고 비교합니다.
+   */
+  function prepareNext() {
+    var next = activeSlot === 0 ? 1 : 0;
+    stage(next, index + 1,
+          function () { readySlot = next; },
+          function () {
+            readySlot = -1;
+            log("warn", "[AHEADFAIL] 미리 준비 실패 — 끝난 뒤에 열겠습니다");
+          });
+  }
+
+  /* ------------------------------------------------------------------
+   * D — 로컬에 받아두고 재생
+   * ---------------------------------------------------------------- */
+
+  function downloadAll(done) {
+    if (!CAP.download || !CAP.filesystem) {
+      log("err", "[NOLOCAL] tizen.download / filesystem 없음 — 이 조합은 건너뜁니다");
+      nextPhase();
+      return;
+    }
+
+    var remaining = PLAYLIST.length;
+    log("info", "[DL] 로컬 내려받기 시작 " + remaining + "개");
+
+    setTimeout(function () {
+      if (remaining > 0) {
+        log("err", "[DLTIMEOUT] 60초 내 완료 안 됨 — 남은 " + remaining + "개");
+        remaining = 0;
+        nextPhase();
+      }
+    }, 60000);
+
+    for (var i = 0; i < PLAYLIST.length; i++) {
+      (function (url) {
+        var req;
+        try {
+          req = new window.tizen.DownloadRequest(url, "downloads");
+        } catch (e) {
+          log("err", "DownloadRequest 생성 실패: " + dump(e));
+          return;
+        }
+
+        window.tizen.download.start(req, {
+          onprogress: function () {},
+          onpaused: function () {},
+          oncanceled: function () { log("warn", "취소됨 " + shortName(url)); },
+          oncompleted: function (id, path) {
+            try {
+              window.tizen.filesystem.resolve(path, function (file) {
+                localPaths[url] = file.toURI();
+                log("ok", "[DLOK] " + shortName(url) + " -> " + localPaths[url]);
+                if (--remaining === 0) done();
+              }, function (e) {
+                log("err", "[RESOLVEFAIL] " + dump(e));
+              }, "r");
+            } catch (e) {
+              log("err", "resolve 예외: " + dump(e));
+            }
+          },
+          onfailed: function (id, e) {
+            log("err", "[DLFAIL] " + shortName(url) + " " + dump(e));
+          }
+        });
+      })(PLAYLIST[i]);
+    }
+  }
+
+  /* ------------------------------------------------------------------
+   * 제어
+   * ---------------------------------------------------------------- */
+
+  function setMode(next) {
+    stop();
+    MODE = next;
+    document.getElementById("mode").textContent = modeLabel();
+    log("info", "모드 " + next + " 로 바꿨습니다. ENTER 를 누르면 시작합니다.");
+  }
+
+  function modeLabel() {
+    return (MODE === "B" ? "B 단일" : "C 더블버퍼") + (useLocal ? " + 로컬" : "");
+  }
+
+  function start() {
+    if (running) { log("warn", "이미 돌고 있습니다. 0 으로 멈추고 다시 누르십시오."); return; }
+
+    if (!CAP.avplay && !CAP.avplaystore) {
+      log("err", "[NOAVPLAY] AVPlay 없음");
+      return;
+    }
+    if (MODE !== "B" && !CAP.avplaystore) {
+      log("err", "[NOSTORE] avplaystore 없음 — 모드 B 만 가능");
+      return;
+    }
+
+    runGen += 1;
+    index = 0;
+    gapMax = 0;
+    completedAt = 0;
+
+    players = [newPlayer("P1")];
+    if (MODE !== "B") players.push(newPlayer("P2"));
+
+    function go() {
+      running = true;
+      try {
+        stage(0, index, function () {
+          startSlot(0);
+          if (MODE !== "B" && PREPARE_AHEAD) prepareNext();
+        }, function () {
+          running = false;
+          nextPhase();
+        });
+      } catch (e) {
+        running = false;
+        log("err", "[STARTFAIL] " + dump(e));
+        nextPhase();
+      }
+    }
+
+    if (useLocal) downloadAll(go); else go();
+  }
+
+  function stop() {
+    runGen += 1;
+    running = false;
+    readySlot = -1;
+    completedAt = 0;
+    stopWatch();
+    for (var i = 0; i < players.length; i++) hardStop(i);
+    players = [];
+    document.getElementById("now").textContent = "—";
+    log("info", "정지");
+  }
+
+  function onKey(e) {
+    var code = e.keyCode;
+    var key = e.key;
+
+    // 어떤 리모컨이 어떤 코드를 보내는지 눈으로 확인합니다.
+    log("info", "키 입력 keyCode=" + code + " key=" + String(key));
+
+    if (autoMode) {
+      autoMode = false;
+      log("warn", "키가 들어와서 자동 실험을 멈췄습니다. 이제 수동입니다.");
+    }
+
+    if (code === 49 || key === "1") return setMode("B");
+    if (code === 50 || key === "2") return setMode("C");
+    if (code === 51 || key === "3") return setMode("D");
+    if (code === 52 || key === "4") {
+      while (lines.length) logEl.removeChild(lines.shift());
+      return;
+    }
+    if (code === 53 || key === "5") {
+      PREPARE_AHEAD = !PREPARE_AHEAD;
+      log("warn", "다음 영상 미리 준비 " + (PREPARE_AHEAD ? "켬" : "끔") +
+                  " — 0 으로 멈추고 ENTER 로 다시 시작하십시오.");
+      return;
+    }
+    if (code === 54 || key === "6") {
+      singleOnly = !singleOnly;
+      log("warn", "단일 영상 반복 " + (singleOnly ? "켬" : "끔") +
+                  " — 0 으로 멈추고 ENTER 로 다시 시작하십시오.");
+      return;
+    }
+    if (code === 48 || key === "0" || code === 413) return stop();
+    if (code === 13 || key === "Enter" || code === 415) return start();
+    if (code === 10009) { e.preventDefault(); return; }  // BACK 으로 나가지 않도록
+  }
+
+  /* ------------------------------------------------------------------
+   * 시작
+   * ---------------------------------------------------------------- */
+
+  /** 부팅 단계를 화면 왼쪽 위에 찍습니다. 어디서 멈췄는지 눈으로 봅니다. */
+  function boot(message) {
+    try {
+      var el = document.getElementById("boot");
+      if (el) el.innerHTML += "<div>" + message + "</div>";
+    } catch (e) {}
+    remote(message);
+  }
+
+  window.onerror = function (message, src, line, col, err) {
+    boot("<span style='color:#ff6b6b'>JS 오류: " + String(message) +
+         " @" + line + ":" + col + "</span>");
+    try {
+      log("err", "window.onerror " + message + " @" + line + ":" + col + " " + dump(err));
+    } catch (e) {}
+    return false;
+  };
+
+  document.addEventListener("keydown", onKey, false);
+
+  /**
+   * AVPlay 가 있을 때만 플레이어용 object 를 만듭니다.
+   *
+   * 처음에는 HTML 에 두 개를 박아뒀는데, 플러그인이 없는 삼성 내장
+   * 브라우저에서 "renderer process has crashed" 로 죽었습니다.
+   * 실행 환경을 확인한 뒤에 만드는 쪽이 안전합니다.
+   */
+  function createPlayerObjects() {
+    if (!CAP.avplay && !CAP.avplaystore) {
+      log("info", "AVPlay 가 없어 플레이어 영역을 만들지 않았습니다.");
+      return;
+    }
+    var stage = document.getElementById("stage");
+    for (var i = 1; i <= 2; i++) {
+      var o = document.createElement("object");
+      o.id = "av" + i;
+      o.className = "av";
+      o.type = "application/avplayer";
+      stage.appendChild(o);
+    }
+    log("ok", "[OBJ] 플레이어 영역 2개 생성");
+  }
+
+  function init() {
+    boot("[BOOT3] 초기화 시작");
+
+    probe();
+    computeRect();
+    renderCaps();
+
+    log("info", "[CAPS] webapis=" + (CAP.webapis ? 1 : 0) +
+                " avplay=" + (CAP.avplay ? 1 : 0) +
+                " avplaystore=" + (CAP.avplaystore ? 1 : 0) +
+                " tizen=" + (CAP.tizen ? 1 : 0) +
+                " download=" + (CAP.download ? 1 : 0) +
+                " filesystem=" + (CAP.filesystem ? 1 : 0));
+    log("info", "[RECT] " + RECT.w + "x" + RECT.h);
+    document.getElementById("mode").textContent = modeLabel();
+    reportDevice();
+    createPlayerObjects();
+
+    if (!CAP.avplay && !CAP.avplaystore) {
+      log("err", "AVPlay 를 찾지 못했습니다. 일반 브라우저라면 정상입니다 — " +
+                 "삼성 사이니지에서 열어야 실제 검증이 됩니다.");
+    } else {
+      log("ok", "AVPlay 사용 가능. ENTER 를 누르면 시작합니다.");
+    }
+
+    if (!CAP.download || !CAP.filesystem) {
+      log("warn", "tizen.download / filesystem 없음 — 모드 D 는 .wgt 패키징 후에 가능합니다.");
+    }
+
+    if (!CAP.avplay && !CAP.avplaystore) {
+      boot("[BOOT4-NOAVPLAY] AVPlay 없음 — 자동 시작하지 않습니다");
+      return;
+    }
+
+    boot("[BOOT4] 준비 완료 — 3초 뒤 자동 시작");
+
+    /**
+     * 리모컨 키가 앱으로 들어오지 않는 기기가 있어서 자동으로 시작합니다.
+     * 키가 들어오면 수동 모드로 바뀝니다.
+     */
+    setTimeout(function () {
+      if (!autoMode) return;
+      boot("[BOOT5] 자동 실험 시작");
+      applyPhase(0);
+      start();
+    }, 3000);
+  }
+
+  /**
+   * webapis.js 를 나중에, 비동기로 붙입니다.
+   *
+   * head 에서 블로킹으로 읽게 두면 `$WEBAPIS` 치환이 실패했을 때 그 자리에서
+   * 페이지가 멈출 수 있습니다. 되든 안 되든 3초 안에 init 으로 넘어갑니다.
+   */
+  function loadWebapis(done) {
+    var fired = false;
+    function once(reason) {
+      if (fired) return;
+      fired = true;
+      boot("[WEBAPIS] " + reason);
+      done();
+    }
+
+    setTimeout(function () { once("webapis TIMEOUT"); }, 3000);
+
+    try {
+      var s = document.createElement("script");
+      s.src = "$WEBAPIS/webapis/webapis.js";
+      s.onload = function () { once("webapis.js OK"); };
+      s.onerror = function () { once("webapis.js MISSING"); };
+      document.head.appendChild(s);
+    } catch (e) {
+      once("webapis INJECT-FAIL " + dump(e));
+    }
+  }
+
+  boot("[BOOT2] JS 실행됨");
+  loadWebapis(init);
+})();
+</script>
+</body>
+</html>

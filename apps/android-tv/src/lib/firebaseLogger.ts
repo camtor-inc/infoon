@@ -33,7 +33,7 @@ const firebaseConfig = {
 const app = getApps().length ? getApps()[0] : initializeApp(firebaseConfig);
 const db = getFirestore(app);
 
-// 편성표 구독(scheduleStore.ts)도 같은 Firestore 인스턴스를 쓴다.
+// 편성표 구독(scheduleStore.ts)은 SCHEDULE_SOURCE = "firestore" 일 때만 이 인스턴스를 쓴다(A4 이후 기본은 서버).
 export { db };
 
 const DEVICE_LOGS_COLLECTION = "infoon_tv_logs";

@@ -30,7 +30,10 @@ import {
   extractPlaylistBucketsForDevice,
   flattenPlaylistBuckets,
 } from "../lib/playlist";
-import { subscribeTimeSchedule } from "../lib/scheduleStore";
+import {
+  refreshTimeScheduleNow,
+  subscribeTimeSchedule,
+} from "../lib/scheduleStore";
 import {
   TimeScheduleEntry,
   formatLocalDateTime,
@@ -3697,6 +3700,10 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
           });
 
           void loadPlaylistRef.current("pusher_refresh");
+
+          // 어드민은 편성을 저장하면 refresh 를 보낸다. 편성을 서버에서
+          // 10분마다 읽으므로(A4) 여기서 바로 다시 읽어야 저장 직후 반영된다.
+          refreshTimeScheduleNow("pusher_refresh");
           return;
         }
 
@@ -4257,7 +4264,7 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
   /**
    * ── 편성 구독 ────────────────────────────────────────────────
    *
-   * 편성표를 Firestore 에서 구독해 ref 에 담아둔다. 여기서 무슨 일이 나도
+   * 편성표를 서버에서 읽어(A4: 부팅·10분마다·Pusher refresh) ref 에 담아둔다. 여기서 무슨 일이 나도
    * 화면에는 영향이 없어야 한다 — 구독 실패는 scheduleStore 안에서 재구독
    * 백오프로 처리되고, 편성표가 영영 안 오면 "편성 없음"이 되어 지금까지와
    * 같은 동작이 된다.

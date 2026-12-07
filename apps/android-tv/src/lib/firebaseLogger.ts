@@ -2,6 +2,7 @@ import { initializeApp, getApps } from "firebase/app";
 import { getFirestore, serverTimestamp, doc, setDoc } from "firebase/firestore";
 
 import { withTimeout } from "./apiClient";
+import { enqueueServerLog, postServerStatus } from "./serverTelemetry";
 import { formatLocalDate } from "./timeSchedule";
 
 /**
@@ -326,7 +327,7 @@ export async function sendDeviceLog(params: {
     const safeEventType = sanitizeDocIdPart(String(eventType));
     const docId = `${safeDeviceId}_${now}_${safeEventType}`;
 
-    const logPayload = normalizeForFirestore({
+    const common = {
       deviceId,
       eventType,
       level,
@@ -335,8 +336,16 @@ export async function sendDeviceLog(params: {
       reloadCount: params.reloadCount ?? null,
       payload: params.payload ?? {},
       source: "android-native",
-      createdAt: serverTimestamp(),
       clientCreatedAt: now,
+    };
+
+    // A3-1: 우리 서버로도(이중 전송). Firestore 를 기다리기 전에 넣습니다 —
+    // Firestore 가 막힌 학교에서도 서버 쪽은 가도록.
+    enqueueServerLog(normalizeForFirestore(common));
+
+    const logPayload = normalizeForFirestore({
+      ...common,
+      createdAt: serverTimestamp(),
     });
 
     await withTimeout(
@@ -424,7 +433,7 @@ export async function updateDeviceStatus(params: {
     const deviceId = String(params.deviceId || "unknown");
     const now = Date.now();
 
-    const statusPayload = normalizeForFirestore({
+    const statusCommon = {
       deviceId,
       online: params.online ?? true,
       currentUrl: params.currentUrl || "",
@@ -446,8 +455,16 @@ export async function updateDeviceStatus(params: {
       network: params.network ?? {},
       payload: params.payload ?? {},
 
-      updatedAt: serverTimestamp(),
       clientUpdatedAt: now,
+    };
+
+    // A3-1: 우리 서버로도. 기다리지 않습니다 — 아래 Firestore 쓰기와 명령
+    // 처리를 늦추지 않게. 실패는 postServerStatus 가 삼킵니다.
+    void postServerStatus(deviceId, normalizeForFirestore(statusCommon));
+
+    const statusPayload = normalizeForFirestore({
+      ...statusCommon,
+      updatedAt: serverTimestamp(),
     });
 
     // 상태 쓰기도 같은 이유로 시간을 건다. 여기는 await 하는 호출부가

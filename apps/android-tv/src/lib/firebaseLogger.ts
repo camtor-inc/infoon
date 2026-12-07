@@ -43,7 +43,22 @@ const lastSentMap: Record<string, number> = {};
 
 type LogLevel = "info" | "warn" | "error";
 
-const LOG_THROTTLE_MS = 60_000;
+/**
+ * Firestore 에도 쓰는가 — **A3-2 의 스위치** (2026-12-07).
+ *
+ * A3-1 은 Firestore 와 우리 서버 양쪽에 보냅니다(이중 전송). 서버 쪽이
+ * 확인되면 이것을 false 로 바꿔 OTA 합니다. 그러면
+ *
+ *   1. Firestore 에 상태·로그를 쓰지 않습니다(쓰기 한도 문제가 사라짐)
+ *   2. 아래 상한이 **서버용으로 커집니다.** 상한이 낮았던 이유는 Firestore
+ *      무료 한도(쓰기 2만/일)였습니다. 서버는 기기당 하루 5,000건까지 받고,
+ *      더 자세한 로그가 원래 목적입니다
+ *
+ * 지금(true)은 예전과 똑같이 동작합니다.
+ */
+export const FIRESTORE_TELEMETRY_ENABLED = true;
+
+const LOG_THROTTLE_MS = FIRESTORE_TELEMETRY_ENABLED ? 60_000 : 15_000;
 
 /**
  * 하루 쓰기 상한.
@@ -56,8 +71,8 @@ const LOG_THROTTLE_MS = 60_000;
  * 그래서 기기당 하루 총량과 eventType별 총량을 함께 제한한다.
  * (40대 x 400건 = 16,000건으로, 상태 기록 몫을 남겨둔다)
  */
-const MAX_LOGS_PER_DAY = 300;
-const MAX_LOGS_PER_EVENT_TYPE_PER_DAY = 40;
+const MAX_LOGS_PER_DAY = FIRESTORE_TELEMETRY_ENABLED ? 300 : 2_000;
+const MAX_LOGS_PER_EVENT_TYPE_PER_DAY = FIRESTORE_TELEMETRY_ENABLED ? 40 : 200;
 
 /**
  * error 레벨 전용 상한. 위 총량과 **따로** 셉니다.
@@ -71,7 +86,7 @@ const MAX_LOGS_PER_EVENT_TYPE_PER_DAY = 40;
  * error 는 종류가 6개뿐(허용목록 참고)이라 별도 풀을 줘도 총량이 크게 늘지
  * 않습니다. 기기당 하루 최대 300 + 60 = 360건, 40대면 14,400건입니다.
  */
-const MAX_ERROR_LOGS_PER_DAY = 60;
+const MAX_ERROR_LOGS_PER_DAY = FIRESTORE_TELEMETRY_ENABLED ? 60 : 400;
 
 let quotaDayKey = "";
 let dailyLogCount = 0;
@@ -343,6 +358,8 @@ export async function sendDeviceLog(params: {
     // Firestore 가 막힌 학교에서도 서버 쪽은 가도록.
     enqueueServerLog(normalizeForFirestore(common));
 
+    if (!FIRESTORE_TELEMETRY_ENABLED) return;
+
     const logPayload = normalizeForFirestore({
       ...common,
       createdAt: serverTimestamp(),
@@ -461,6 +478,8 @@ export async function updateDeviceStatus(params: {
     // A3-1: 우리 서버로도. 기다리지 않습니다 — 아래 Firestore 쓰기와 명령
     // 처리를 늦추지 않게. 실패는 postServerStatus 가 삼킵니다.
     void postServerStatus(deviceId, normalizeForFirestore(statusCommon));
+
+    if (!FIRESTORE_TELEMETRY_ENABLED) return;
 
     const statusPayload = normalizeForFirestore({
       ...statusCommon,

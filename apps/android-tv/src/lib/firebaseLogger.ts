@@ -188,6 +188,8 @@ const ALLOWED_INFO_LOGS = new Set([
   // "지금 편성대로면 재생 목록이 이렇게 됐을 것"을 실제로 바꾸기 전에 며칠치
   // 데이터로 확인하기 위한 것이다.
   "SCHEDULE_SHADOW",
+  // A4: 부팅 후 서버에서 편성을 처음 받았을 때 한 번. 서버 읽기가 도는지 확인용
+  "SCHEDULE_SERVER_LOADED",
 ]);
 
 const ALLOWED_WARN_LOGS = new Set([
@@ -243,6 +245,8 @@ const ALLOWED_WARN_LOGS = new Set([
   // 두 저장소가 나뉘어 있어 형식이 어긋나도 알 방법이 없었고, 그동안은
   // "그럴듯하게 틀린 판정"이 조용히 통과했다. 이 신호가 그걸 드러낸다.
   "SCHEDULE_INVALID_ENTRY",
+  // A4: 서버에서 편성을 못 읽음(갖고 있던 편성으로 계속)
+  "SCHEDULE_FETCH_FAILED",
 ]);
 
 const ALLOWED_ERROR_LOGS = new Set([

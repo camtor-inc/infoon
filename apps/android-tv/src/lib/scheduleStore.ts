@@ -216,6 +216,21 @@ function subscribeServer(
       }
 
       failures = 0;
+
+      // 부팅 후 처음 받았을 때 한 번만 남긴다. 서버 읽기가 실제로 도는지
+      // 확인할 유일한 신호다(성공은 평소에 로그를 남기지 않는다).
+      if (!serverDelivered) {
+        void sendDeviceLog({
+          deviceId,
+          eventType: "SCHEDULE_SERVER_LOADED",
+          level: "info",
+          message: "편성표를 서버에서 받았습니다",
+          payload: {
+            entries: data.entries.length,
+            updatedAt: data.updatedAt ?? null,
+          },
+        });
+      }
       serverDelivered = true;
 
       const key = JSON.stringify([data.updatedAt ?? null, data.entries]);

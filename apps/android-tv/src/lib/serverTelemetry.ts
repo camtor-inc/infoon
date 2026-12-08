@@ -25,6 +25,8 @@
  * 흔들리면 안 됩니다.
  */
 
+import AsyncStorage from "@react-native-async-storage/async-storage";
+
 import { getActiveApiBase, withTimeout } from "./apiClient";
 import { getSavedAuth } from "./storage";
 
@@ -41,6 +43,71 @@ type LogEntry = Record<string, unknown>;
 let queue: LogEntry[] = [];
 let flushing = false;
 let timer: ReturnType<typeof setTimeout> | null = null;
+
+/**
+ * 대기열을 디스크에도 둡니다 (12/09).
+ *
+ * 50% 배포 뒤 대조에서 새 판 기기의 로그 중 Firestore 에만 들어온 것이
+ * 24시간에 9건 있었습니다. 전부 **앱이 내려가기 직전**(APP_BACKGROUNDED,
+ * 업데이트 확인 직후, 망 끊김 중)이었습니다. Firestore SDK 는 바로 쓰는데
+ * 여기는 60초를 모아 보내므로, 그 사이 전원이 꺼지거나 앱이 다시 뜨면
+ * 메모리의 대기열이 사라졌습니다. Firestore 쓰기를 끊으면(A3-2) 그 로그는
+ * 아무 데도 남지 않습니다.
+ *
+ * 다시 보내도 안전합니다. 서버가 로그마다 중복 키를 계산해 한 번만 저장합니다.
+ */
+const PERSIST_KEY = "infoon.serverLogQueue.v1";
+const PERSIST_MAX = 300; // 디스크에는 최근 것만. AsyncStorage 상한을 먹지 않게
+const PERSIST_DELAY_MS = 2_000;
+
+let restored = false;
+let persistTimer: ReturnType<typeof setTimeout> | null = null;
+
+/** 앱이 곧 내려가거나 다시 뜰 수 있는 로그. 모으지 않고 바로 보냅니다. */
+const URGENT_EVENTS = new Set([
+  "APP_BACKGROUNDED",
+  "UPDATE_AVAILABLE",
+  "UPDATE_FETCHED",
+]);
+
+function persistSoon() {
+  if (persistTimer) return;
+  persistTimer = setTimeout(() => {
+    persistTimer = null;
+    void persistNow();
+  }, PERSIST_DELAY_MS);
+}
+
+async function persistNow() {
+  try {
+    if (queue.length === 0) await AsyncStorage.removeItem(PERSIST_KEY);
+    else
+      await AsyncStorage.setItem(
+        PERSIST_KEY,
+        JSON.stringify(queue.slice(-PERSIST_MAX)),
+      );
+  } catch {
+    /* 디스크가 안 돼도 메모리 대기열로 계속 */
+  }
+}
+
+/** 지난번에 못 보낸 것을 되살립니다. 앱이 뜬 뒤 첫 로그 때 한 번. */
+async function restoreOnce() {
+  if (restored) return;
+  restored = true;
+  try {
+    const raw = await AsyncStorage.getItem(PERSIST_KEY);
+    if (!raw) return;
+    const saved = JSON.parse(raw);
+    if (!Array.isArray(saved) || saved.length === 0) return;
+    queue = [...saved.slice(-PERSIST_MAX), ...queue];
+    if (queue.length > MAX_QUEUE) queue.splice(0, queue.length - MAX_QUEUE);
+    console.log("[SERVER_LOG_RESTORED]", saved.length);
+    scheduleFlush();
+  } catch {
+    /* 깨진 값이면 버린다 */
+  }
+}
 
 class HttpError extends Error {
   constructor(readonly status: number) {
@@ -107,8 +174,20 @@ export function enqueueServerLog(entry: LogEntry) {
   });
   if (queue.length > MAX_QUEUE) queue.splice(0, queue.length - MAX_QUEUE);
 
-  if (queue.length >= MAX_BATCH) void flushServerLogs();
-  else scheduleFlush();
+  void restoreOnce();
+
+  const urgent =
+    entry.level === "error" || URGENT_EVENTS.has(String(entry.eventType));
+
+  if (urgent) {
+    // 디스크에 먼저. 보내기 전에 전원이 내려가도 다음 부팅에 보낸다.
+    void persistNow();
+    void flushServerLogs();
+  } else {
+    persistSoon();
+    if (queue.length >= MAX_BATCH) void flushServerLogs();
+    else scheduleFlush();
+  }
 }
 
 export async function flushServerLogs() {
@@ -123,9 +202,11 @@ export async function flushServerLogs() {
     try {
       await post("/digital_board/telemetry/logs", token, { logs: batch });
       queue.splice(0, batch.length);
+      void persistNow();
     } catch (error) {
       if (isPermanent(error)) {
         queue.splice(0, batch.length);
+        void persistNow();
         console.log("[SERVER_LOG_DROPPED]", String(error), batch.length);
       } else {
         console.log("[SERVER_LOG_RETRY]", String(error));

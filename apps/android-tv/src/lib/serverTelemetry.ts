@@ -28,6 +28,7 @@
 import AsyncStorage from "@react-native-async-storage/async-storage";
 
 import { getActiveApiBase, withTimeout } from "./apiClient";
+import { getLogContext } from "./logContext";
 import { getSavedAuth } from "./storage";
 
 /** 끄려면 false 로 바꿔 OTA. 서버 쪽 문제로 기기가 영향을 받을 일은 없지만, 손잡이는 둡니다. */
@@ -166,8 +167,18 @@ export function enqueueServerLog(entry: LogEntry) {
 
   // 서버 상한(메시지·주소 2,000자, 이벤트 이름 100자)을 넘으면 **묶음 전체가**
   // 422 로 거절됩니다. 긴 오류 메시지 한 줄 때문에 199건이 버려지지 않게 자릅니다.
+  // ctx: 장애 진단 정보(logContext.ts). 서버로 가는 사본에만 붙입니다 -
+  // 중복 키는 기기·시각·종류라 ctx 가 달라도 같은 로그로 봅니다.
+  let ctx: unknown = null;
+  try {
+    ctx = getLogContext();
+  } catch {
+    ctx = null;
+  }
+
   queue.push({
     ...entry,
+    ctx,
     eventType: clip(entry.eventType, 100),
     message: clip(entry.message, 2000),
     url: clip(entry.url, 2000),

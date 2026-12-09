@@ -34,6 +34,7 @@ import {
   refreshTimeScheduleNow,
   subscribeTimeSchedule,
 } from "../lib/scheduleStore";
+import { setLogContext } from "../lib/logContext";
 import {
   TimeScheduleEntry,
   formatLocalDateTime,
@@ -3266,6 +3267,11 @@ export function PlayerScreen({ token, deviceId, onLogout }: PlayerScreenProps) {
       pusherConnected,
     };
   }, [status, errorMessage, pusherConnected]);
+
+  // 로그에 붙는 "그때 무엇을 하던 중이었나"(logContext.ts).
+  useEffect(() => {
+    setLogContext({ status, items: contentsRef.current.length });
+  }, [status]);
 
   useEffect(() => {
     getCurrentStatusPayloadRef.current = (reason: string) => {

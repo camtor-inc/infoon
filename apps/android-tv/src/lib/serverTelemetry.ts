@@ -231,14 +231,52 @@ export async function flushServerLogs() {
   }
 }
 
-/** 상태 한 번. 기다리지 않아도 됩니다(실패는 삼킴). */
+/**
+ * 상태 한 번. 기다리지 않아도 됩니다(실패는 삼킴).
+ *
+ * **망 오류면 30초 뒤 한 번 더 보냅니다 (12/10).** Firestore SDK 는 못 보낸
+ * 쓰기를 붙들고 있다가 망이 돌아오면 보내 줬습니다. Firestore 를 끊으면
+ * (A3-2) 그 역할이 없어져, 하트비트 하나를 놓치면 다음 하트비트(15분)까지
+ * 어드민에 "정지" 처럼 보입니다. 더 새 상태가 오면 그것으로 갈아 끼웁니다 -
+ * 옛 상태를 늦게 보내 새 상태를 덮지 않게.
+ */
+const STATUS_RETRY_MS = 30_000;
+let pendingStatus: { deviceId: string; status: Record<string, unknown> } | null = null;
+let statusRetryTimer: ReturnType<typeof setTimeout> | null = null;
+
+async function sendStatusOnce(deviceId: string, status: Record<string, unknown>) {
+  const { token } = await getSavedAuth();
+  if (!token) throw new Error("NO_TOKEN");
+  await post(`/digital_board/telemetry/status/${deviceId}`, token, status);
+}
+
+function scheduleStatusRetry() {
+  if (statusRetryTimer) return;
+  statusRetryTimer = setTimeout(() => {
+    statusRetryTimer = null;
+    const job = pendingStatus;
+    pendingStatus = null;
+    if (!job) return;
+    sendStatusOnce(job.deviceId, job.status).catch((error) => {
+      // 한 번만 더. 그 뒤는 다음 하트비트에 맡깁니다(끝없이 쌓지 않게).
+      console.log("[SERVER_STATUS_RETRY_FAILED]", String(error));
+    });
+  }, STATUS_RETRY_MS);
+}
+
 export async function postServerStatus(deviceId: string, status: Record<string, unknown>) {
   if (!SERVER_TELEMETRY_ENABLED || !isNumericDeviceId(deviceId)) return;
+
+  // 새 상태가 나가면 기다리던 옛 상태는 버립니다.
+  pendingStatus = null;
+
   try {
-    const { token } = await getSavedAuth();
-    if (!token) return;
-    await post(`/digital_board/telemetry/status/${deviceId}`, token, status);
+    await sendStatusOnce(deviceId, status);
   } catch (error) {
     console.log("[SERVER_STATUS_FAILED]", String(error));
+    if (!isPermanent(error) && String(error) !== "Error: NO_TOKEN") {
+      pendingStatus = { deviceId, status };
+      scheduleStatusRetry();
+    }
   }
 }

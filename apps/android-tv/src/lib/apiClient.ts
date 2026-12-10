@@ -59,6 +59,40 @@ const API_BASES = [API_BASE_URL, API_FALLBACK_BASE_URL] as const;
  */
 let activeBaseIndex = 0;
 
+/* ── 토큰 갈아 끼우기 (JWT 교체 2단계, 12/10) ─────────────────────
+ *
+ * 서버가 JWT 비밀값을 바꿨습니다. 옛 비밀값 토큰은 학교 계정이면 한동안
+ * 받아 주되 응답에 `X-Token-Legacy: 1` 을 붙입니다. 그걸 보거나 401 을
+ * 받으면 저장된 계정으로 다시 로그인해 새 토큰을 받습니다(authRefresh.ts).
+ *
+ * 순환 import 를 피하려고 여기에는 "알릴 곳" 만 두고, 실제 로그인은
+ * authRefresh.ts 가 등록합니다.
+ *
+ * PlayerScreen 은 앱이 뜰 때 읽은 토큰을 계속 넘깁니다. 새 토큰을 받은 뒤
+ * 옛 토큰으로 오는 요청은 여기서 새 토큰으로 바꿔 보냅니다. 다음 실행부터는
+ * 저장소에서 새 토큰을 읽습니다.
+ */
+type AuthHooks = {
+  onLegacyToken?: () => void;
+  onUnauthorized?: () => Promise<string | null>;
+};
+
+let authHooks: AuthHooks = {};
+let tokenSwap: { from: string; to: string } | null = null;
+
+export function setAuthHooks(hooks: AuthHooks) {
+  authHooks = hooks;
+}
+
+export function setTokenSwap(from: string, to: string) {
+  if (from && to && from !== to) tokenSwap = { from, to };
+}
+
+function effectiveToken(token?: string | null) {
+  if (token && tokenSwap && token === tokenSwap.from) return tokenSwap.to;
+  return token;
+}
+
 export function getActiveApiBase() {
   return API_BASES[activeBaseIndex];
 }
@@ -103,6 +137,14 @@ async function requestOnce<T>(
     `FETCH_${path}`,
   );
 
+  if (token && res.headers?.get?.("x-token-legacy") === "1") {
+    try {
+      authHooks.onLegacyToken?.();
+    } catch {
+      /* 알리기 실패가 요청을 망치지 않게 */
+    }
+  }
+
   // 본문 수신에도 타임아웃이 필요하다.
   //
   // withTimeout 은 fetch 프라미스만 감싼다. 서버가 헤더만 보내고 본문을
@@ -144,14 +186,21 @@ export async function fetchJson<T = unknown>(
 
   let lastError: unknown = new Error("NO_API_BASE");
 
+  token = effectiveToken(token);
+
   for (const index of order) {
     try {
-      const data = await requestOnce<T>(
-        API_BASES[index],
-        path,
-        token,
-        options,
-      );
+      let data: T;
+      try {
+        data = await requestOnce<T>(API_BASES[index], path, token, options);
+      } catch (error) {
+        // 401 이면 한 번만: 새 토큰을 받아 같은 주소로 다시.
+        if (!token || !serializeError(error).includes("HTTP_401")) throw error;
+        const fresh = await authHooks.onUnauthorized?.().catch(() => null);
+        if (!fresh || fresh === token) throw error;
+        token = fresh;
+        data = await requestOnce<T>(API_BASES[index], path, token, options);
+      }
 
       if (activeBaseIndex !== index) {
         activeBaseIndex = index;

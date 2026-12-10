@@ -129,14 +129,24 @@ async function post(path: string, token: string, body: unknown) {
     REQUEST_TIMEOUT_MS,
     `TELEMETRY_${path}`,
   );
+  if (res.status === 401) {
+    // 토큰이 막혔습니다. 새로 받아 두면 다음 보내기 때 저장소에서 읽습니다.
+    void import("./authRefresh").then((m) => m.refreshToken("telemetry_401"));
+  }
   if (!res.ok) throw new HttpError(res.status);
 }
 
-/** 다시 보내도 소용없는 실패인가. 그러면 그 묶음은 버립니다(무한 재시도 방지). */
+/**
+ * 다시 보내도 소용없는 실패인가. 그러면 그 묶음은 버립니다(무한 재시도 방지).
+ *
+ * 401 은 버리지 않습니다(12/10). 토큰을 새로 받으면(authRefresh.ts) 다음
+ * 보내기 때 저장소에서 새 토큰을 읽어 그대로 나갑니다. 대기열은 상한이 있어
+ * 끝없이 쌓이지 않습니다.
+ */
 function isPermanent(error: unknown) {
   if (!(error instanceof HttpError)) return false; // 망·타임아웃은 다시
   const s = error.status;
-  return s >= 400 && s < 500 && s !== 408 && s !== 429;
+  return s >= 400 && s < 500 && s !== 401 && s !== 408 && s !== 429;
 }
 
 function clip(value: unknown, max: number) {

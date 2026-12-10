@@ -35,6 +35,10 @@ import {
   subscribeTimeSchedule,
 } from "../lib/scheduleStore";
 import { setLogContext } from "../lib/logContext";
+import { installAuthRefresh } from "../lib/authRefresh";
+
+// JWT 교체 2단계: 옛 토큰이면 저장된 계정으로 다시 로그인(authRefresh.ts)
+installAuthRefresh();
 import {
   TimeScheduleEntry,
   formatLocalDateTime,

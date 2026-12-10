@@ -20,6 +20,11 @@ export async function getSavedAuth() {
   };
 }
 
+/** 토큰만 바꿉니다(다시 로그인해 새 토큰을 받았을 때). */
+export async function saveToken(token: string) {
+  await AsyncStorage.setItem(STORAGE_KEYS.TOKEN, token);
+}
+
 export async function saveAuth(payload: {
   token: string;
   deviceId: string;

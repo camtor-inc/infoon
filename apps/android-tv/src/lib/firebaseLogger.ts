@@ -190,6 +190,8 @@ const ALLOWED_INFO_LOGS = new Set([
   "SCHEDULE_SHADOW",
   // A4: 부팅 후 서버에서 편성을 처음 받았을 때 한 번. 서버 읽기가 도는지 확인용
   "SCHEDULE_SERVER_LOADED",
+  // JWT 교체 2단계: 저장된 계정으로 다시 로그인해 새 토큰을 받음
+  "TOKEN_REFRESHED",
 ]);
 
 const ALLOWED_WARN_LOGS = new Set([
@@ -247,6 +249,8 @@ const ALLOWED_WARN_LOGS = new Set([
   "SCHEDULE_INVALID_ENTRY",
   // A4: 서버에서 편성을 못 읽음(갖고 있던 편성으로 계속)
   "SCHEDULE_FETCH_FAILED",
+  // JWT 교체 2단계: 다시 로그인 실패(비밀번호 변경 등)
+  "TOKEN_REFRESH_FAILED",
 ]);
 
 const ALLOWED_ERROR_LOGS = new Set([

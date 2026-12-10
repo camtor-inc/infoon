@@ -247,9 +247,10 @@ function subscribeServer(
 
       console.log("[SCHEDULE] fetch failed:", error);
 
-      // 막힌 학교망에서는 계속 실패한다. 처음 한 번과 그 뒤 대략 한 시간에
-      // 한 번만 남긴다(10분 간격이면 6번째마다).
-      if (failures === 1 || failures % 6 === 0) {
+      // 부팅 직후 첫 시도는 망이 아직 안 붙어 실패하는 일이 흔하다(12/10 대조:
+      // 실패 25건 중 23건이 30초 뒤 재시도에서 바로 받음). 그건 남기지 않고,
+      // **재시도까지 실패하면** 남긴다. 그 뒤로는 대략 한 시간에 한 번.
+      if (failures === 2 || failures % 6 === 0) {
         void sendDeviceLog({
           deviceId,
           eventType: "SCHEDULE_FETCH_FAILED",

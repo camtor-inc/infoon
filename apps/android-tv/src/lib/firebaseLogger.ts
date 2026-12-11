@@ -54,9 +54,13 @@ type LogLevel = "info" | "warn" | "error";
  *      무료 한도(쓰기 2만/일)였습니다. 서버는 기기당 하루 5,000건까지 받고,
  *      더 자세한 로그가 원래 목적입니다
  *
- * 지금(true)은 예전과 똑같이 동작합니다.
+ * **2026-12-11 false 로 바꿈.** 선행 조건: A3-1 대조(직접 전송 확인), 어드민
+ * 기기 상세 창을 서버로(Firestore 직접 읽기 없음), 상태 재전송(serverTelemetry),
+ * 로그 대기열 디스크 보관. 되돌리려면 true 로 바꿔 OTA 하면 됩니다.
+ *
+ * 옛 빌드 기기는 계속 Firestore 에 쓰므로 다리(A2)는 그대로 둡니다.
  */
-export const FIRESTORE_TELEMETRY_ENABLED = true;
+export const FIRESTORE_TELEMETRY_ENABLED = false;
 
 const LOG_THROTTLE_MS = FIRESTORE_TELEMETRY_ENABLED ? 60_000 : 15_000;
 
